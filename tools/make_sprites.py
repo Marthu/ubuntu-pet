@@ -232,7 +232,7 @@ ANIMATIONS = {
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    meta = {"name": "像素橘猫", "frame_size": SIZE, "cling_seam_x": 4 / SIZE, "animations": {}}
+    meta = {"name": "像素橘猫", "frame_size": SIZE, "cling_seam_x": 4 / SIZE, "mouth": [0.735, 0.52], "animations": {}}
     for name, (fps, frames) in ANIMATIONS.items():
         sheet = QImage(SIZE * len(frames), SIZE, QImage.Format.Format_ARGB32)
         sheet.fill(0)

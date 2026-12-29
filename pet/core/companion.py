@@ -168,6 +168,7 @@ CLING_LINES = ["偷偷看你～", "抓紧啦！", "在忙什么呢？", "这里�
 PET_LINES = ["咕噜咕噜～", "摸头最舒服啦～", "呼噜呼噜，别停～", "最喜欢你摸我啦！"]
 FEED_FISH_LINES = ["嗷呜～小鱼干真香！", "咔嚓咔嚓，酥脆小鱼干！", "谢谢投喂！再来一条～"]
 FEED_CAN_LINES = ["哇！是豪华猫罐头！", "太丰盛啦，幸福到转圈～", "吃得饱饱的，最喜欢你了！"]
+YOGURT_LINES = ["吧唧吧唧～", "酸酸甜甜！", "再来一勺～", "啊——", "好滑好香～"]
 HUNGRY_LINES = ["肚子咕噜噜叫了，想吃小鱼干～", "有点饿啦，能喂点零食吗？"]
 CHASE_CAUGHT_LINES = ["抓到光标啦！", "喵！抓住你了～", "嘿嘿，追上啦！"]
 JUMP_LINES = ["起飞！", "跳过来啦～", "换个窗台晒太阳"]
@@ -350,6 +351,17 @@ class CompanionTracker:
         self.energy = min(100.0, self.energy + 6.0)
         self.on_interact(3)
         return self.lines.pick(FEED_FISH_LINES)
+
+    def eat_yogurt(self, finished: bool) -> str:
+        """吃到一勺酸奶。整碗吃完才算一次投喂。"""
+        self.hunger = min(100.0, self.hunger + 5.0)
+        self.energy = min(100.0, self.energy + 1.0)
+        self.on_interact(1)
+        if not finished:
+            return self.lines.pick(YOGURT_LINES)
+        self.feeds += 1
+        self.on_interact(3)
+        return "一整碗都吃光啦，你喂的最好吃！"
 
     def pet(self) -> str:
         self.on_interact(2)

@@ -25,7 +25,7 @@ except OSError:
     ctypes.CDLL(str(ROOT / "vendor" / "libxcb-cursor.so.0"), mode=ctypes.RTLD_GLOBAL)
 
 from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, Qt, QUrl
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QMouseEvent
+from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QImage, QMouseEvent, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 
 from pet.config import USER_SKINS_DIR, Settings
@@ -46,8 +46,8 @@ def pump(sec):
         time.sleep(0.005)
 
 
-def mouse(kind, pos, button=L, buttons=L):
-    w = ctrl.window
+def mouse(kind, pos, button=L, buttons=L, w=None):
+    w = w or ctrl.window
     local = QPointF(w.mapFromGlobal(pos))
     app.sendEvent(w, QMouseEvent(kind, local, QPointF(pos), button, buttons, Qt.KeyboardModifier.NoModifier))
 
@@ -95,6 +95,26 @@ def cpu_percent(sec):
         time.sleep(0.01)
     b = resource.getrusage(resource.RUSAGE_SELF)
     return (b.ru_utime + b.ru_stime - a.ru_utime - a.ru_stime) / (time.monotonic() - t) * 100
+
+
+def shot(name):
+    """设置 E2E_SHOTS 目录时，把测试窗口按屏幕位置合成截图，方便人工检查外观。"""
+    folder = os.environ.get("E2E_SHOTS")
+    if not folder:
+        return
+    layers = (ctrl.window, ctrl.yogurt.bowl, ctrl.yogurt.spoon, ctrl.effects, ctrl.bubble)
+    layers = [w for w in layers if w.isVisible()]
+    area = layers[0].geometry()
+    for w in layers:
+        area = area.united(w.geometry())
+    canvas = QImage(area.size() * 2, QImage.Format.Format_ARGB32)
+    canvas.setDevicePixelRatio(2)
+    canvas.fill(QColor("#2b303b"))
+    p = QPainter(canvas)
+    for w in layers:
+        p.drawPixmap(w.pos() - area.topLeft(), w.grab())
+    p.end()
+    canvas.save(str(Path(folder) / f"{name}.png"))
 
 
 def info(widget):
@@ -251,6 +271,59 @@ def check_reminders():
     ctrl.set_user_hidden(False)
     assert "收衣服" in ctrl.bubble.text, "重新出现后应补说错过的提醒"
     ctrl.cancel_pomodoro()
+
+
+def check_yogurt():
+    for facing in (1, -1):
+        ctrl.recenter()
+        ctrl.behavior.facing = facing
+        feeds, love = ctrl.companion.feeds, ctrl.companion.affection
+        ctrl.toggle_nap()
+        ctrl.toggle_yogurt()  # 睡着时也会醒来吃
+        table = ctrl.yogurt
+        assert table.active and table.spoon.isVisible() and ctrl.behavior.state is State.IDLE
+        pump(0.3)
+
+        def spoon_to(x, y, steps=12):
+            here = table.tip()
+            for i in range(1, steps + 1):
+                at = here + (QPointF(x, y) - here) * (i / steps)
+                pos = (at - table.spoon.tip()).toPoint() + grip
+                mouse(QEvent.Type.MouseMove, pos, NONE, w=table.spoon)
+                pump(0.012)
+
+        grip = (table.spoon.tip() + QPointF(20 * table.spoon.direction, -20)).toPoint()
+        mouse(QEvent.Type.MouseButtonPress, table.spoon.place + grip, w=table.spoon)
+        mouth = ctrl._mouth_pos()
+        shot(f"yogurt_open_{facing}")
+        spoon_to(table.tip().x(), mouth[1] - 40)  # 从碗上方绕过去
+        spoon_to(*mouth)
+        assert table.rules.servings == 6, "空勺子不能喂"
+        for left in range(5, -1, -1):
+            rim = table.bowl.opening().translated(QPointF(table.bowl.place))
+            spoon_to(rim.left() + 12, rim.center().y())
+            spoon_to(rim.right() - 12, rim.center().y())
+            assert table.rules.loaded and table.spoon.loaded
+            if left == 3:
+                shot(f"yogurt_scoop_{facing}")
+            assert ctrl.behavior.facing == facing
+            spoon_to(*mouth)
+            assert table.rules.servings == left, (left, table.rules.servings, ctrl.behavior.state)
+            if left == 3:
+                pump(0.1)
+                shot(f"yogurt_eat_{facing}")
+        assert not table.active and not table.bowl.isVisible() and ctrl.behavior.state is State.REACT
+        assert ctrl.companion.feeds == feeds + 1 and ctrl.companion.affection >= love + 9
+        pump(2)
+
+    ctrl.toggle_yogurt()
+    w = ctrl.yogurt.bowl
+    mouse(QEvent.Type.MouseButtonPress, w.place + QPoint(20, 40), Qt.MouseButton.RightButton, w=w)
+    assert not ctrl.yogurt.active
+    ctrl.toggle_yogurt()
+    ctrl.window.hide()
+    assert not ctrl.yogurt.bowl.isVisible() and not ctrl.yogurt.spoon.isVisible()
+    ctrl.window.show()
 
 
 def check_shutdown():

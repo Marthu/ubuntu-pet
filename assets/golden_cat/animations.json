@@ -5,6 +5,8 @@
   "smooth": true,
   "drag_anchor_y": 0.18,
   "cling_seam_x": 0.094,
+  "mouth": [0.785, 0.555],
+  "mouth_frames": 4,
   "animations": {
     "idle": {
       "file": "idle.png",

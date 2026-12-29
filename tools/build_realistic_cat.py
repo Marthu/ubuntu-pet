@@ -209,6 +209,8 @@ def main():
         "smooth": True,
         "drag_anchor_y": 0.18,
         "cling_seam_x": cling_seam_ratio,
+        "mouth": [0.785, 0.555],
+        "mouth_frames": 4,
         "animations": {},
     }
 

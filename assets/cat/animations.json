@@ -2,6 +2,7 @@
   "name": "\u50cf\u7d20\u6a58\u732b",
   "frame_size": 32,
   "cling_seam_x": 0.125,
+  "mouth": [0.735, 0.52],
   "animations": {
     "idle": {
       "file": "idle.png",

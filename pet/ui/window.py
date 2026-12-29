@@ -1,7 +1,7 @@
 """精简后的纯视图窗口：只负责透明置顶绘制、点击穿透遮罩、鼠标与文件拖放事件转发。"""
 
-from PySide6.QtCore import QPoint, Qt, Signal
-from PySide6.QtGui import QImage, QPainter, QRegion
+from PySide6.QtCore import QPoint, QPointF, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QRegion
 from PySide6.QtWidgets import QApplication, QWidget
 
 
@@ -33,6 +33,7 @@ class PetWindow(QWidget):
         self._image: QImage | None = None
         self._smooth = False
         self._draw_dy = 0
+        self._licking: QPointF | None = None
         self._press_pos: QPoint | None = None
         self._dragging = False
 
@@ -41,6 +42,12 @@ class PetWindow(QWidget):
         self._smooth = smooth
         self._draw_dy = draw_dy
         self.update()
+
+    def set_licking(self, mouth: QPointF | None):
+        """在嘴边画上酸奶和舌头；mouth 是占画面的比例，None 表示擦干净。"""
+        if mouth != self._licking:
+            self._licking = mouth
+            self.update()
 
     def apply_mask(self, region: QRegion):
         self.setMask(region)
@@ -58,6 +65,16 @@ class PetWindow(QWidget):
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         target = self.rect().translated(0, self._draw_dy) if self._draw_dy else self.rect()
         p.drawImage(target, self._image)
+        if self._licking is not None:
+            s = self.width()
+            m = QPointF(self._licking.x() * s, self._licking.y() * s + self._draw_dy)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#f07f8f"))
+            p.drawEllipse(m + QPointF(0, s * 0.012), s * 0.014, s * 0.020)
+            p.setBrush(QColor("#fffdf8"))
+            for dx, dy, r in ((-0.022, -0.002, 0.012), (0.024, 0.002, 0.010), (-0.008, 0.030, 0.008)):
+                p.drawEllipse(m + QPointF(dx * s, dy * s), r * s, r * s * 0.8)
 
     def showEvent(self, event):
         super().showEvent(event)

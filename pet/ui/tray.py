@@ -29,6 +29,9 @@ class Tray:
         feed_menu.addAction("小鱼干（+22 饱食）").triggered.connect(lambda: controller.feed_pet("fish"))
         feed_menu.addAction("豪华猫罐头（+45 饱食）").triggered.connect(lambda: controller.feed_pet("can"))
 
+        self.yogurt_action = feed_menu.addAction("酸奶（自己动手喂）")
+        self.yogurt_action.triggered.connect(controller.toggle_yogurt)
+
         action_menu = self.menu.addMenu("快捷动作")
         action_menu.addAction("跳到隔壁窗口").triggered.connect(lambda: controller.try_window_jump(force_announce=True))
         self.nap_action = action_menu.addAction("哄睡 / 打个盹")
@@ -191,6 +194,7 @@ class Tray:
         self.status_action.setText(summary)
         self.toggle.setText("显示" if c.user_hidden else "隐藏")
         self.nap_action.setText("叫醒小猫" if sleeping else "哄睡 / 打个盹")
+        self.yogurt_action.setText("收起酸奶碗" if c.yogurt.active else "酸奶（自己动手喂）")
         running = c.companion.pomodoro_phase != "off"
         for act in self.pomo_starts:
             act.setVisible(not running)

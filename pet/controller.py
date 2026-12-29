@@ -7,7 +7,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, QPointF, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QCursor, QGuiApplication
 from PySide6.QtWidgets import QApplication
 
@@ -32,6 +32,7 @@ from .ui.animation import SKIN_ERRORS, SpriteSet
 from .ui.bubble import Bubble
 from .ui.effects import ParticleOverlay
 from .ui.window import PetWindow
+from .ui.yogurt import YogurtTable
 
 TICK_MS = {State.FALL: 16, State.JUMP: 16, State.WALK: 33, State.REACT: 33, State.DRAG: 50}
 TICK_MS_STILL = 80
@@ -40,6 +41,7 @@ FOLLOW_POLL_MS = 33  # 窗口正在移动
 BG_POLL_MS = 1000
 AUTOSAVE_SEC = 60.0
 THROW_SPEED = 700.0
+LICK_SEC = 1.3
 CHAT_INTERVAL = (75.0, 165.0)
 JUMP_INTERVAL = (22.0, 48.0)
 
@@ -66,6 +68,8 @@ class PetController(QObject):
         self.bubble = Bubble()
         self.effects = ParticleOverlay()
         self.effects.enabled = settings.effects_enabled
+        self.yogurt = YogurtTable(self._mouth_pos)
+        self._lick_until = 0.0
         self.sound = SoundPlayer(enabled=settings.sound_enabled)
         self.tracker = X11WindowTracker()
         self.cursor = CursorController()
@@ -110,6 +114,10 @@ class PetController(QObject):
         self._apply_mode()
         self.window.setWindowOpacity(settings.opacity / 100)
         self.window.set_click_through(settings.click_through)
+
+        self.yogurt.scooped.connect(lambda: self.say("啊——张嘴等着啦", ms=1500))
+        self.yogurt.eaten.connect(self._on_yogurt_eaten)
+        self.yogurt.closed.connect(self._on_yogurt_closed)
 
         # 绑定视图信号
         self.window.left_clicked.connect(self._on_left_click)
@@ -296,7 +304,33 @@ class PetController(QObject):
 
         self.link.after_update(prev_y)
 
-        # 光标互动（抚摸 / 追鼠标 / 靠近避让）
+        if self.yogurt.active:
+            self._wait_for_spoon()
+        else:
+            self._update_cursor_play(now)
+
+        # 睡觉时定时飘出柔和的 Zzz 粒子
+        if self.behavior.state is State.SLEEP:
+            self._zzz_in -= dt
+            if self._zzz_in <= 0:
+                self._zzz_in = random.uniform(1.6, 2.4)
+                self.emit_particles("zzz", 1)
+
+        idle = self.behavior.state is State.IDLE and not self.yogurt.active
+        if idle and self.companion.pomodoro_phase != "focus":
+            self._chat_in -= dt
+            if self._chat_in <= 0:
+                self.say(self.companion.lines.random_chat(self._active_app, hungry=self.companion.is_hungry))
+            if self.settings.mode == "free" and self.settings.window_jump:
+                self._jump_in -= dt
+                if self._jump_in <= 0:
+                    self._jump_in = random.uniform(*JUMP_INTERVAL)
+                    self.try_window_jump()
+
+        self._sync()
+
+    def _update_cursor_play(self, now: float):
+        """光标互动：抚摸、追鼠标、靠近避让。"""
         cur = QCursor.pos()
         vis = self.pet_visual_rect()
         act = self.cursor.update(
@@ -322,25 +356,6 @@ class PetController(QObject):
                 self.say(self.companion.lines.pick(CHASE_CAUGHT_LINES))
                 self.status_changed.emit()
 
-        # 睡觉时定时飘出柔和的 Zzz 粒子
-        if self.behavior.state is State.SLEEP:
-            self._zzz_in -= dt
-            if self._zzz_in <= 0:
-                self._zzz_in = random.uniform(1.6, 2.4)
-                self.emit_particles("zzz", 1)
-
-        if self.behavior.state is State.IDLE and self.companion.pomodoro_phase != "focus":
-            self._chat_in -= dt
-            if self._chat_in <= 0:
-                self.say(self.companion.lines.random_chat(self._active_app, hungry=self.companion.is_hungry))
-            if self.settings.mode == "free" and self.settings.window_jump:
-                self._jump_in -= dt
-                if self._jump_in <= 0:
-                    self._jump_in = random.uniform(*JUMP_INTERVAL)
-                    self.try_window_jump()
-
-        self._sync()
-
     def _sync(self):
         b = self.behavior
         name = b.state.value
@@ -356,8 +371,13 @@ class PetController(QObject):
             mask = self.sprites.mask(name, b.facing, self.side)
             self.window.apply_mask(mask.translated(0, draw_dy) if draw_dy else mask)
 
+        licking = b.state is State.IDLE and time.monotonic() < self._lick_until
+        self.window.set_licking(QPointF(*self._mouth_ratio()) if licking else None)
+
         clip = self.sprites.clip_for(name)
-        frame = (*mask_key, clip.index_at(b.elapsed))
+        waiting = self.yogurt.active and b.state is State.IDLE
+        index = self.sprites.waiting_index(b.elapsed) if waiting else clip.index_at(b.elapsed)
+        frame = (*mask_key, index)
         if frame != self._shown_frame:
             self._shown_frame = frame
             self.window.render_frame(clip.frames(b.facing)[frame[-1]], self.sprites.smooth, draw_dy)
@@ -407,6 +427,7 @@ class PetController(QObject):
             self._win_timer.stop()
             self.bubble.hide()
             self.effects.clear()
+            self.yogurt.close()
             self.link.cancel_jump()
             self.behavior.release()
         self.status_changed.emit()
@@ -511,7 +532,70 @@ class PetController(QObject):
         self.status_changed.emit()
         self.save()
 
+    # ---- 喂酸奶 ----
+
+    def toggle_yogurt(self):
+        """端出酸奶碗和勺子，再点一次收起。"""
+        if self.yogurt.active:
+            self.yogurt.close()
+            return
+        if self._user_hidden:
+            self.set_user_hidden(False)
+        if not self.window.isVisible():
+            return
+        if self.behavior.state in (State.DRAG, State.FALL, State.JUMP):
+            self.say("等我站稳再吃～", ms=2000)
+            return
+        if self.link.anchor is not None and self.link.anchor.is_side:
+            self.link.detach()
+        self.behavior.wake()
+        pet = self.pet_rect()
+        if self.behavior.state is State.FALL:
+            pet.moveTop(round(self.behavior.bounds.ground))  # 开着重力从窗口边下来，碗放在落点旁
+        self.behavior.facing = self.yogurt.open(pet, self.behavior.facing, self._screen.availableGeometry())
+        self._apply_mode()
+        self.say("按住勺子㧟一勺，喂到我嘴边～", ms=5000)
+        self.status_changed.emit()
+        self._sync()
+
+    def _mouth_ratio(self) -> tuple[float, float]:
+        x, y = self.sprites.mouth
+        return (x if self.behavior.facing > 0 else 1.0 - x), y
+
+    def _mouth_pos(self) -> tuple[float, float] | None:
+        """嘴在屏幕上的位置；没站好时喂不了。"""
+        if self.behavior.state is not State.IDLE:
+            return None
+        x, y = self._mouth_ratio()
+        return self.behavior.x + x * self.side, self.behavior.y + y * self.side
+
+    def _wait_for_spoon(self):
+        """等着被喂：不走开、不睡着，脸朝着勺子。"""
+        b = self.behavior
+        b.since_interaction = 0.0
+        if b.state is State.IDLE and self.yogurt.spoon.held:
+            dx = self.yogurt.tip().x() - (b.x + self.side / 2)
+            if abs(dx) > self.side * 0.25:
+                b.facing = 1 if dx > 0 else -1
+
+    def _on_yogurt_eaten(self, finished: bool):
+        self.sound.play("feed")
+        self.say(self.companion.eat_yogurt(finished), ms=3000 if finished else 1500)
+        self.emit_particles("heart", 6 if finished else 2)
+        if finished:
+            self.behavior.celebrate()
+        else:
+            self._lick_until = time.monotonic() + LICK_SEC
+        self.status_changed.emit()
+        self._sync()
+
+    def _on_yogurt_closed(self):
+        self._apply_mode()
+        self.status_changed.emit()
+        self.save()
+
     def toggle_nap(self):
+        self.yogurt.close()
         if self.behavior.state is State.SLEEP:
             self.behavior.wake()
             self.say(self.companion.lines.pick(WAKE_LINES))
@@ -528,6 +612,7 @@ class PetController(QObject):
         """一键召回到主屏幕中下方，防止多屏或角落里找不到。"""
         if self._user_hidden:
             self.set_user_hidden(False)
+        self.yogurt.close()
         self.link.cancel()
         self._screen = QGuiApplication.primaryScreen()
         area = self._screen.availableGeometry()
@@ -576,10 +661,11 @@ class PetController(QObject):
         self.save()
 
     def _apply_mode(self):
-        self.behavior.set_walking_enabled(self.settings.mode == "free")
+        self.behavior.set_walking_enabled(self.settings.mode == "free" and not self.yogurt.active)
         self.behavior.auto_wake = self.settings.mode != "still"
 
     def _resize_keeping_feet(self, new_side: int):
+        self.yogurt.close()
         old = self.side
         self.side = new_side
         self.behavior.x += (old - self.side) / 2
@@ -684,6 +770,7 @@ class PetController(QObject):
         self._last_save = time.monotonic()
 
     def shutdown(self):
+        self.yogurt.close()
         self._bg_timer.stop()
         self._timer.stop()
         self._win_timer.stop()

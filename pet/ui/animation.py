@@ -36,6 +36,9 @@ class SpriteSet:
         self.smooth: bool = bool(meta.get("smooth", False))
         self.drag_anchor_y: float = float(meta.get("drag_anchor_y", 0.25))
         self.cling_seam_x: float = float(meta.get("cling_seam_x", 0.125))
+        mouth_x, mouth_y = meta.get("mouth", (0.75, 0.55))  # 待机朝右时嘴的位置
+        self.mouth: tuple[float, float] = (float(mouth_x), float(mouth_y))
+        self._mouth_frames = int(meta.get("mouth_frames", 0))
         self.clips: dict[str, Clip] = {}
         self._masks: dict[tuple[str, int, int], QRegion] = {}
         for name, info in meta["animations"].items():
@@ -61,6 +64,15 @@ class SpriteSet:
 
     def top_pad_for(self, side: int) -> int:
         return int(side * self.idle_top_pad)
+
+    def waiting_index(self, elapsed: float) -> int:
+        """等着被喂时的待机帧：只在开头嘴没有偏离 mouth 的几帧里来回播放。"""
+        clip = self.clips["idle"]
+        n = min(self._mouth_frames, len(clip.right))
+        if n <= 1:
+            return 0 if n == 1 else clip.index_at(elapsed)
+        step = int(elapsed * clip.fps) % (2 * n - 2)
+        return min(step, 2 * n - 2 - step)
 
     def _load(self, path: Path, fps: float) -> Clip:
         size = self.frame_size
