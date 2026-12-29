@@ -14,12 +14,16 @@ try:
 except OSError:
     ctypes.CDLL(str(ROOT / "vendor" / "libxcb-cursor.so.0"), mode=ctypes.RTLD_GLOBAL)
 
-from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import QApplication
+# Wayland 不允许程序自己决定窗口位置，走 XWayland 才能移动和置顶。
+if os.environ.get("XDG_SESSION_TYPE") == "wayland" and os.environ.get("DISPLAY"):
+    os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
-from pet.config import Settings
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+
+from pet.config import USER_SKINS_DIR, Settings
 from pet.controller import PetController
-from pet.ui.animation import SpriteSet, discover_skins
+from pet.ui.animation import SKIN_ERRORS, SpriteSet, discover_skins
 from pet.ui.tray import Tray
 
 SERVER_NAME = f"desktop-pet-{os.getuid()}"
@@ -44,18 +48,29 @@ def main() -> int:
     if not server.listen(SERVER_NAME):
         print(f"无法创建单实例套接字：{server.errorString()}", file=sys.stderr)
 
-    skins = discover_skins(ROOT / "assets")
+    skins = discover_skins(ROOT / "assets", USER_SKINS_DIR)
     skin_map = {sid: path for sid, _, path in skins}
     settings = Settings.load()
     if settings.skin not in skin_map:
         settings.skin = "golden_cat" if "golden_cat" in skin_map else skins[0][0]
 
-    controller = PetController(SpriteSet(skin_map[settings.skin]), settings, skins)
+    try:
+        sprites = SpriteSet(skin_map[settings.skin])
+    except SKIN_ERRORS as e:
+        print(f"外观 {settings.skin} 加载失败，改用默认外观：{e}", file=sys.stderr)
+        settings.skin = "golden_cat"
+        sprites = SpriteSet(skin_map[settings.skin])
+    if settings.click_through and not QSystemTrayIcon.isSystemTrayAvailable():
+        settings.click_through = False  # 没有托盘就没法再关掉穿透
+
+    controller = PetController(sprites, settings, skins)
     tray = Tray(controller)  # noqa: F841 需要保持引用
 
     def on_second_launch():
         server.nextPendingConnection().deleteLater()
         controller.set_user_hidden(False)
+        if controller.settings.click_through:
+            controller.set_click_through(False)  # 重新启动一次即可找回被穿透的宠物
 
     server.newConnection.connect(on_second_launch)
     app.aboutToQuit.connect(controller.shutdown)

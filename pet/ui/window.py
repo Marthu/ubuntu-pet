@@ -45,6 +45,11 @@ class PetWindow(QWidget):
     def apply_mask(self, region: QRegion):
         self.setMask(region)
 
+    def set_click_through(self, enabled: bool):
+        """鼠标完全穿透。直接改原生窗口标志，避免 QWidget.setWindowFlag 重建窗口造成闪烁。"""
+        self.winId()  # 确保原生窗口已创建
+        self.windowHandle().setFlag(Qt.WindowType.WindowTransparentForInput, enabled)
+
     def paintEvent(self, _event):
         if self._image is None:
             return

@@ -3,11 +3,13 @@
 import json
 import os
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
 SETTINGS_FILE = CONFIG_HOME / "desktop_pet" / "settings.json"
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+USER_SKINS_DIR = DATA_HOME / "desktop_pet" / "skins"
 AUTOSTART_FILE = CONFIG_HOME / "autostart" / "desktop-pet.desktop"
 MAIN_FILE = Path(__file__).resolve().parent.parent / "main.py"
 
@@ -18,6 +20,7 @@ MODES = {
     "dodge": "靠近自动避让",
     "still": "原地休息",
 }
+OPACITIES = {100: "不透明", 80: "80%", 60: "60%", 40: "40%"}
 REMINDER_OPTIONS = {
     0: "关闭",
     30: "每 30 分钟",
@@ -36,9 +39,12 @@ class Settings:
     window_snap: bool = True
     window_jump: bool = True
     fullscreen_hide: bool = True
-    sound_enabled: bool = True
+    sound_enabled: bool = False
     effects_enabled: bool = True
+    click_through: bool = False
+    opacity: int = 100
     reminder_minutes: int = 0
+    reminders: list[dict] = field(default_factory=list)
     skin: str = "golden_cat"
     affection: int = 0
     feeds: int = 0
@@ -58,6 +64,10 @@ class Settings:
             return cls()
         except (OSError, ValueError) as e:
             print(f"设置文件无法读取，使用默认设置：{e}", file=sys.stderr)
+            try:  # 留一份备份，避免下次保存时把养成进度和提醒彻底覆盖掉
+                SETTINGS_FILE.replace(SETTINGS_FILE.with_suffix(".broken"))
+            except OSError:
+                pass
             return cls()
         s = cls()
         if not isinstance(data, dict):
@@ -70,11 +80,18 @@ class Settings:
             s.mode = data["mode"]
         elif isinstance(data.get("walking"), bool) and not data["walking"]:
             s.mode = "still"
-        for flag in ("gravity", "window_snap", "window_jump", "fullscreen_hide", "sound_enabled", "effects_enabled"):
+        for flag in (
+            "gravity", "window_snap", "window_jump", "fullscreen_hide",
+            "sound_enabled", "effects_enabled", "click_through",
+        ):
             if isinstance(data.get(flag), bool):
                 setattr(s, flag, data[flag])
         if data.get("reminder_minutes") in REMINDER_OPTIONS:
             s.reminder_minutes = data["reminder_minutes"]
+        if data.get("opacity") in OPACITIES:
+            s.opacity = data["opacity"]
+        if isinstance(data.get("reminders"), list):
+            s.reminders = data["reminders"]
         if isinstance(data.get("skin"), str) and data["skin"]:
             s.skin = data["skin"]
         for key in ("affection", "feeds"):

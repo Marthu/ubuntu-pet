@@ -33,15 +33,21 @@ class Behavior:
     IDLE_RANGE = (3.0, 9.0)
     MIN_WALK = 40.0
     SLEEP_AFTER = 180.0
+    NAP_RANGE = (150.0, 360.0)
+    MAX_THROW = 1500.0
+    MIN_THROW = 250.0
 
     def __init__(self, bounds: Bounds, x: float, y: float, react_time: float = 1.0, rng=None, gravity=False):
         self.rng = rng or random.Random()
         self.react_time = react_time
         self.walking_enabled = True
+        self.auto_wake = True  # 睡够了自己醒；原地休息模式下关闭
+        self.sleep_after = self.SLEEP_AFTER
         self.gravity = gravity  # 关闭时停在松手的高度，打开时落到地面
         self.facing = 1
         self.x, self.y = x, y
         self.fall_speed = 0.0
+        self.throw_vx = 0.0
         self.since_interaction = 0.0
         self.target_x = x
         self._walk_speed_mult = 1.0
@@ -61,8 +67,11 @@ class Behavior:
         if state is State.IDLE:
             self.idle_time = self.rng.uniform(*self.IDLE_RANGE)
             self._walk_speed_mult = 1.0
+        elif state is State.SLEEP:
+            self.nap_time = self.rng.uniform(*self.NAP_RANGE)
         elif state is State.FALL:
             self.fall_speed = 0.0
+            self.throw_vx = 0.0
 
     def set_bounds(self, bounds: Bounds):
         """屏幕或大小变化时调用。拖动、扒边或跳跃中不改位置，脱离后再修正。"""
@@ -129,6 +138,12 @@ class Behavior:
             self.facing = 1 if target_x > self.x else -1
         self._enter(State.JUMP)
 
+    def cancel_jump(self, bounds: Bounds):
+        """跳跃途中被打断：停在当前位置并恢复到给定范围。"""
+        if self.state is State.JUMP:
+            self._enter(State.IDLE)
+            self.set_bounds(bounds)
+
     def walk_to(self, target_x: float, speed_mult: float = 1.0):
         """主动走到指定水平位置（供追鼠标/避让模式使用）。"""
         if self.state not in (State.IDLE, State.WALK, State.SLEEP):
@@ -175,22 +190,31 @@ class Behavior:
         if self.state is State.DRAG:
             self.x, self.y = x, y
 
-    def release(self):
+    def release(self, vx: float = 0.0, vy: float = 0.0):
+        """松手。开启重力时带着松手速度飞出去，否则停在原地。"""
         if self.state is not State.DRAG:
             return
         self.since_interaction = 0.0
         self._clamp()
         self._enter(State.FALL if self.gravity else State.IDLE)
+        if self.gravity and (vx * vx + vy * vy) ** 0.5 >= self.MIN_THROW:
+            self.throw_vx = min(max(vx, -self.MAX_THROW), self.MAX_THROW)
+            self.fall_speed = min(max(vy, -self.MAX_THROW), self.MAX_FALL_SPEED)
+            if abs(self.throw_vx) > 1.0:
+                self.facing = 1 if self.throw_vx > 0 else -1
 
     def update(self, dt: float):
         self.just_landed_jump = False
         self.elapsed += dt
         self.since_interaction += dt
         if self.state is State.IDLE:
-            if self.since_interaction >= self.SLEEP_AFTER:
+            if self.since_interaction >= self.sleep_after:
                 self._enter(State.SLEEP)
             elif self.elapsed >= self.idle_time:
                 self._start_walk()
+        elif self.state is State.SLEEP:
+            if self.auto_wake and self.elapsed >= self.nap_time:
+                self.wake()
         elif self.state is State.WALK:
             self._walk(dt)
         elif self.state is State.REACT:
@@ -227,6 +251,15 @@ class Behavior:
     def _fall(self, dt: float):
         self.fall_speed = min(self.fall_speed + self.GRAVITY * dt, self.MAX_FALL_SPEED)
         self.y += self.fall_speed * dt
+        if self.y < self.bounds.top:
+            self.y = self.bounds.top
+            self.fall_speed = max(0.0, self.fall_speed)
+        if self.throw_vx:
+            self.x += self.throw_vx * dt
+            if not self.bounds.left <= self.x <= self.bounds.right:  # 撞到屏幕边弹回
+                self.x = min(max(self.x, self.bounds.left), self.bounds.right)
+                self.throw_vx *= -0.5
+                self.facing = -self.facing
         if self.y >= self.bounds.ground:
             self.y = self.bounds.ground
             self._enter(State.IDLE)

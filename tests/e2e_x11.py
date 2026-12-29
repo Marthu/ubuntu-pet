@@ -1,0 +1,286 @@
+"""真实 X11 桌面自测：.venv/bin/python -E tests/e2e_x11.py
+
+会短暂显示一只测试宠物和两个小窗口。使用临时配置目录，不影响正在运行的宠物和它的存档；
+鼠标与拖放是 Qt 合成事件，不会移动真实光标。
+"""
+
+import ctypes
+import json
+import os
+import resource
+import shutil
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+TMP = Path(tempfile.mkdtemp(prefix="desktop_pet_e2e_"))
+os.environ["XDG_CONFIG_HOME"] = str(TMP / "config")
+os.environ["XDG_DATA_HOME"] = str(TMP / "data")
+try:
+    ctypes.CDLL("libxcb-cursor.so.0", mode=ctypes.RTLD_GLOBAL)
+except OSError:
+    ctypes.CDLL(str(ROOT / "vendor" / "libxcb-cursor.so.0"), mode=ctypes.RTLD_GLOBAL)
+
+from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, Qt, QUrl
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QMouseEvent
+from PySide6.QtWidgets import QApplication, QWidget
+
+from pet.config import USER_SKINS_DIR, Settings
+from pet.controller import PetController
+from pet.core.behavior import State
+from pet.ui.animation import SpriteSet, discover_skins
+from pet.ui.reminder_dialog import ReminderDialog
+from pet.ui.tray import Tray
+
+L = Qt.MouseButton.LeftButton
+NONE = Qt.MouseButton.NoButton
+
+
+def pump(sec):
+    end = time.monotonic() + sec
+    while time.monotonic() < end:
+        app.processEvents()
+        time.sleep(0.005)
+
+
+def mouse(kind, pos, button=L, buttons=L):
+    w = ctrl.window
+    local = QPointF(w.mapFromGlobal(pos))
+    app.sendEvent(w, QMouseEvent(kind, local, QPointF(pos), button, buttons, Qt.KeyboardModifier.NoModifier))
+
+
+def drag(points, step=0.012):
+    mouse(QEvent.Type.MouseButtonPress, points[0])
+    for p in points[1:]:
+        mouse(QEvent.Type.MouseMove, p, NONE)
+        time.sleep(step)
+    mouse(QEvent.Type.MouseButtonRelease, points[-1], L, NONE)
+
+
+def drag_pet_to(x, y):
+    """把宠物左上角拖到 (x, y)，停顿一下再松手。"""
+    grip = QPoint(ctrl.side // 2, round(ctrl.side * ctrl.sprites.drag_anchor_y))
+    start = ctrl.window.pos() + grip
+    end = QPoint(round(x), round(y)) + grip
+    mouse(QEvent.Type.MouseButtonPress, start)
+    mouse(QEvent.Type.MouseMove, start + QPoint(40, 40), NONE)
+    mouse(QEvent.Type.MouseMove, end, NONE)
+    time.sleep(0.15)
+    mouse(QEvent.Type.MouseButtonRelease, end, L, NONE)
+
+
+def input_rect_count():
+    """直接问 X 服务器：宠物窗口还有几块区域会接收鼠标。"""
+    xext, x11 = ctypes.CDLL("libXext.so.6"), ctypes.CDLL("libX11.so.6")
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    f = xext.XShapeGetRectangles
+    f.restype = ctypes.c_void_p
+    f.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+    dpy = x11.XOpenDisplay(None)
+    n, order = ctypes.c_int(), ctypes.c_int()
+    f(dpy, int(ctrl.window.winId()), 2, ctypes.byref(n), ctypes.byref(order))
+    x11.XCloseDisplay(dpy)
+    return n.value
+
+
+def cpu_percent(sec):
+    a, t = resource.getrusage(resource.RUSAGE_SELF), time.monotonic()
+    end = t + sec
+    while time.monotonic() < end:
+        app.processEvents()
+        time.sleep(0.01)
+    b = resource.getrusage(resource.RUSAGE_SELF)
+    return (b.ru_utime + b.ru_stime - a.ru_utime - a.ru_stime) / (time.monotonic() - t) * 100
+
+
+def info(widget):
+    return next(w for w in ctrl._list_windows() if w.wid == int(widget.winId()))
+
+
+def make_window(x, y):
+    w = QWidget(None, Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
+    w.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    w.setGeometry(x, y, 360, 260)
+    w.show()
+    return w
+
+
+def check_skins():
+    for sid, _, _ in ctrl.skins:
+        if sid == "broken":
+            continue
+        ctrl.switch_skin(sid)
+        for scale in (2, 3, 4):
+            ctrl.set_scale(scale)
+            for state in State:
+                ctrl.behavior._enter(state)
+                ctrl._sync()
+                assert not ctrl.window.mask().isEmpty(), (sid, scale, state)
+    assert "mycat" in ctrl._skin_paths, "用户外观没有被发现"
+    ctrl.switch_skin("golden_cat")
+    ctrl.switch_skin("broken")
+    assert ctrl.sprites.id == "golden_cat" and tray.skin_actions["golden_cat"].isChecked()
+    ctrl.set_scale(3)
+    ctrl.recenter()
+
+
+def check_mouse_and_drop():
+    center = ctrl.window.geometry().center()
+    mouse(QEvent.Type.MouseButtonPress, center)
+    mouse(QEvent.Type.MouseButtonRelease, center, L, NONE)
+    assert ctrl.behavior.state is State.REACT and ctrl.bubble.isVisible() and ctrl.effects.isVisible()
+    mime = QMimeData()
+    mime.setUrls([QUrl.fromLocalFile("/tmp/example.py")])
+    args = (Qt.DropAction.CopyAction, mime, L, Qt.KeyboardModifier.NoModifier)
+    enter = QDragEnterEvent(QPoint(50, 80), *args)  # QDropEvent 用浮点坐标，这个仍是整数
+    app.sendEvent(ctrl.window, enter)
+    assert enter.isAccepted()
+    app.sendEvent(ctrl.window, QDropEvent(QPointF(50, 80), *args))
+    assert "example.py" in ctrl.bubble.text
+
+
+def check_window_link():
+    w1, w2 = make_window(260, 420), make_window(740, 380)
+    pump(0.5)
+    # 仍然真实查询 X11，但只保留测试窗口，避免结果取决于用户当时开了哪些窗口
+    own = {int(w1.winId()), int(w2.winId())}
+    ctrl.link._list_windows = lambda: [w for w in ctrl._list_windows() if w.wid in own]
+    r = info(w1).rect
+    drag_pet_to(r.left + 80, r.top - ctrl.side + 6)
+    assert ctrl.link.anchor and (ctrl.link.anchor.wid, ctrl.link.anchor.edge) == (int(w1.winId()), "top"), ctrl.link.anchor
+
+    ctrl.toggle_nap()
+    x, y = ctrl.behavior.x, ctrl.behavior.y
+    w1.move(w1.x() + 50, w1.y() + 30)
+    pump(0.5)
+    assert ctrl.behavior.state is State.SLEEP, "移动窗口不应该吵醒它"
+    assert abs(ctrl.behavior.x - x - 50) <= 4 and abs(ctrl.behavior.y - y - 30) <= 4
+
+    ctrl.window.hide()
+    w1.move(w1.x() - 30, w1.y())
+    pump(0.3)
+    ctrl.window.show()
+    pump(0.2)
+    assert ctrl.link.anchor and abs(ctrl.behavior.x - x - 20) <= 4, "重新显示后应回到窗口上"
+    ctrl.toggle_nap()
+
+    ctrl.set_mode("still")
+    ctrl.bubble.hide()
+    ctrl.effects.clear()
+    pump(1.2)
+    print(f"      趴在窗口上静止时 CPU {cpu_percent(4):.2f}%")
+    # 后面保持原地模式：随机散步会让起跳距离不确定
+
+    ctrl.set_window_snap(False)
+    assert not ctrl.try_window_jump(True) and "吸附" in ctrl.bubble.text
+    ctrl.set_window_snap(True)
+    r = info(w1).rect
+    drag_pet_to(r.right - ctrl.side, r.top - ctrl.side + 6)
+    assert ctrl.link.anchor and ctrl.link.anchor.wid == int(w1.winId()), (ctrl.link.anchor, ctrl.behavior.state)
+    assert ctrl.try_window_jump(True), ctrl.bubble.text
+    pump(1.0)
+    landed = ctrl.link.anchor
+    assert landed and landed.wid == int(w2.winId()), (landed, own, ctrl.behavior.state, ctrl.link._list_windows())
+
+    assert ctrl.try_window_jump(True), ctrl.bubble.text
+    pump(0.1)
+    assert ctrl.behavior.state is State.JUMP
+    ctrl.window.hide()
+    ctrl.window.show()
+    pump(0.8)
+    assert ctrl.link.anchor is None and ctrl.behavior.bounds == ctrl._bounds(), "跳跃中隐藏后范围没恢复"
+
+    r = info(w1).rect
+    drag_pet_to(r.left - ctrl.side // 2 + 6, r.top + 80)
+    assert ctrl.behavior.state is State.CLING, ctrl.link.anchor
+    w1.close()
+    w2.close()
+    pump(0.5)
+    assert ctrl.link.anchor is None
+
+
+def check_throw():
+    ctrl.recenter()
+    ctrl.set_gravity(True)
+    start = ctrl.window.geometry().center()
+    drag([start + QPoint(-14 * i, -14 * i) for i in range(12)])
+    assert ctrl.behavior.state is State.FALL and ctrl.behavior.throw_vx < 0, (ctrl.behavior.state, ctrl.behavior.throw_vx)
+    pump(2.5)
+    assert ctrl.behavior.state is not State.FALL
+    ctrl.set_gravity(False)
+
+
+def check_visibility_options():
+    assert input_rect_count() > 0
+    ctrl.set_click_through(True)
+    ctrl._shown_mask = None  # 强制重设遮罩，确认不会把穿透冲掉
+    ctrl._sync()
+    pump(0.2)
+    assert input_rect_count() == 0 and ctrl.window.isVisible(), input_rect_count()
+    ctrl.set_click_through(False)
+    pump(0.2)
+    assert input_rect_count() > 0
+    ctrl.set_opacity(60)
+    assert abs(ctrl.window.windowOpacity() - 0.6) < 0.01
+    ctrl.set_opacity(100)
+
+
+def check_reminders():
+    dialog = ReminderDialog()
+    dialog.use_clock.setChecked(True)
+    assert dialog.time.isEnabled() and not dialog.minutes.isEnabled()
+    ctrl.add_reminder_in(1, "收衣服")
+    saved = json.loads((TMP / "config/desktop_pet/settings.json").read_text(encoding="utf-8"))
+    assert saved["reminders"][0]["message"] == "收衣服"
+    tray._fill_reminders()
+    assert "收衣服" in tray.reminder_menu.actions()[0].text()
+
+    sent = []
+    ctrl.notified.disconnect()  # 自测时不弹真实系统通知
+    ctrl.notified.connect(sent.append)
+    ctrl.set_user_hidden(True)
+    due = ctrl.reminders.items[0]
+    ctrl.reminders.items[0] = type(due)(due.due.replace(year=2020), due.message)
+    ctrl.start_pomodoro(0, 5)
+    ctrl._bg_poll()
+    assert sent and "收衣服" in sent[0] and "番茄钟完成" in sent[0], sent
+    ctrl.set_user_hidden(False)
+    assert "收衣服" in ctrl.bubble.text, "重新出现后应补说错过的提醒"
+    ctrl.cancel_pomodoro()
+
+
+def check_shutdown():
+    ctrl.recenter()
+    ctrl.set_mode("still")
+    pump(3)
+    print(f"      桌面上静止时 CPU {cpu_percent(4):.2f}%")
+    sounds = ctrl.sound._dir
+    ctrl.shutdown()
+    assert not sounds.exists()
+
+
+app = QApplication([])
+app.setQuitOnLastWindowClosed(False)
+shutil.copytree(ROOT / "assets" / "cat", USER_SKINS_DIR / "mycat")
+(USER_SKINS_DIR / "broken").mkdir()
+(USER_SKINS_DIR / "broken" / "animations.json").write_text('{"name": "坏的"}', encoding="utf-8")
+(USER_SKINS_DIR / "garbage").mkdir()
+(USER_SKINS_DIR / "garbage" / "animations.json").write_text("{oops", encoding="utf-8")
+
+ctrl = PetController(
+    SpriteSet(ROOT / "assets" / "golden_cat"), Settings(), discover_skins(ROOT / "assets", USER_SKINS_DIR)
+)
+tray = Tray(ctrl)
+ctrl.show()
+pump(0.3)
+try:
+    for name, check in list(globals().items()):
+        if name.startswith("check_"):
+            check()
+            print(f"[通过] {name[6:]}")
+finally:
+    shutil.rmtree(TMP, ignore_errors=True)

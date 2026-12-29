@@ -1,6 +1,7 @@
 """加载精灵图、计算点击遮罩，并发现 assets/ 下的所有外观。"""
 
 import json
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +40,8 @@ class SpriteSet:
         self._masks: dict[tuple[str, int, int], QRegion] = {}
         for name, info in meta["animations"].items():
             self.clips[name] = self._load(folder / info["file"], info["fps"])
+        if "idle" not in self.clips:
+            raise ValueError(f"外观缺少 idle 动画：{folder}")
         self.idle_top_pad: float = self._measure_top_pad(self.clips["idle"].right[0])
 
     def _measure_top_pad(self, img: QImage) -> float:
@@ -61,6 +64,8 @@ class SpriteSet:
 
     def _load(self, path: Path, fps: float) -> Clip:
         size = self.frame_size
+        if fps <= 0:
+            raise ValueError(f"fps 必须大于 0：{path}")
         sheet = QImage(str(path))
         if sheet.isNull():
             raise FileNotFoundError(f"无法读取素材：{path}")
@@ -95,12 +100,26 @@ class SpriteSet:
         return self._masks[key]
 
 
-def discover_skins(assets_dir: Path) -> list[tuple[str, str, Path]]:
-    """扫描 assets_dir 下所有带 animations.json 的外观目录，返回 (id, 显示名, 路径)。"""
-    skins = []
-    for folder in sorted(assets_dir.iterdir()):
-        meta_file = folder / "animations.json"
-        if folder.is_dir() and meta_file.is_file():
-            meta = json.loads(meta_file.read_text(encoding="utf-8"))
-            skins.append((folder.name, meta.get("name", folder.name), folder))
-    return skins
+def discover_skins(*roots: Path) -> list[tuple[str, str, Path]]:
+    """扫描各目录下带 animations.json 的外观，返回 (id, 显示名, 路径)。
+
+    写坏的外观会跳过并提示；同名时以先扫描到的（内置）为准。
+    """
+    skins: dict[str, tuple[str, str, Path]] = {}
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for folder in sorted(root.iterdir()):
+            meta_file = folder / "animations.json"
+            if folder.name in skins or not meta_file.is_file():
+                continue
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                skins[folder.name] = (folder.name, str(meta.get("name", folder.name)), folder)
+            except (OSError, ValueError, AttributeError) as e:
+                print(f"跳过无法读取的外观 {folder}：{e}", file=sys.stderr)
+    return list(skins.values())
+
+
+# 加载外观时可能遇到的全部错误（缺文件、尺寸不对、字段缺失或类型错误）。
+SKIN_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, ZeroDivisionError)

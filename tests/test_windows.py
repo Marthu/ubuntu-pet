@@ -5,7 +5,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pet.core.behavior import Behavior, Bounds, State
-from pet.platform.windows import (
+from pet.platform.geometry import (
     Anchor,
     Rect,
     WindowInfo,

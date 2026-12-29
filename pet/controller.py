@@ -1,7 +1,10 @@
 """桌面宠物主控制器：编排状态机、视图、窗口联动、光标互动、粒子特效、音效与陪伴系统。"""
 
+import datetime
 import random
+import sys
 import time
+from collections import deque
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QPoint, QRect, Qt, QTimer, Signal
@@ -20,27 +23,23 @@ from .core.companion import (
     SystemMonitor,
 )
 from .core.cursor import CursorController
+from .core.reminders import ReminderBook
+from .platform.geometry import Rect, active_window_class, has_fullscreen_window
+from .platform.link import PetGeometry, WindowLink
 from .platform.sound import SoundPlayer
-from .platform.windows import (
-    Anchor,
-    Rect,
-    X11WindowTracker,
-    active_window_class,
-    find_jump_target,
-    find_landing_top,
-    find_snap_anchor,
-    has_fullscreen_window,
-    resolve_anchor,
-)
-from .ui.animation import SpriteSet
+from .platform.x11 import X11WindowTracker
+from .ui.animation import SKIN_ERRORS, SpriteSet
 from .ui.bubble import Bubble
 from .ui.effects import ParticleOverlay
 from .ui.window import PetWindow
 
 TICK_MS = {State.FALL: 16, State.JUMP: 16, State.WALK: 33, State.REACT: 33, State.DRAG: 50}
 TICK_MS_STILL = 80
-WINDOW_POLL_MS = 50
+WINDOW_POLL_MS = 120  # 趴在窗口上但窗口没动
+FOLLOW_POLL_MS = 33  # 窗口正在移动
 BG_POLL_MS = 1000
+AUTOSAVE_SEC = 60.0
+THROW_SPEED = 700.0
 CHAT_INTERVAL = (75.0, 165.0)
 JUMP_INTERVAL = (22.0, 48.0)
 
@@ -51,6 +50,7 @@ class PetController(QObject):
     menu_requested = Signal(QPoint)
     sprites_changed = Signal(object)
     status_changed = Signal()
+    notified = Signal(str)  # 宠物不可见时，把提醒交给系统通知
 
     def __init__(self, sprites: SpriteSet, settings: Settings, skins: list[tuple[str, str, Path]] | None = None):
         super().__init__()
@@ -80,10 +80,11 @@ class PetController(QObject):
         )
         self.settings.first_seen = self.companion.first_seen
 
-        self._anchor: Anchor | None = None
-        self._anchor_win_left = 0.0
-        self._pending_jump: tuple[Anchor, float] | None = None
-        self._fall_windows: list = []
+        self.reminders = ReminderBook.load(settings.reminders)
+        self._missed: list[str] = []
+        self._drag_trail: deque[tuple[float, int, int]] = deque(maxlen=12)
+        self._last_follow = 0.0
+        self._last_bg = self._last_save = time.monotonic()
         self._active_app = ""
 
         self._user_hidden = False
@@ -103,9 +104,12 @@ class PetController(QObject):
             x, y = settings.x, settings.y
             self._screen = self._screen_at(x, y)
         self.behavior = Behavior(
-            self._bounds(), x, y, react_time=sprites.clips["react"].duration, gravity=settings.gravity
+            self._bounds(), x, y, react_time=sprites.clip_for("react").duration, gravity=settings.gravity
         )
-        self.behavior.set_walking_enabled(settings.mode == "free")
+        self.link = WindowLink(self.behavior, self._list_windows, self._geometry)
+        self._apply_mode()
+        self.window.setWindowOpacity(settings.opacity / 100)
+        self.window.set_click_through(settings.click_through)
 
         # 绑定视图信号
         self.window.left_clicked.connect(self._on_left_click)
@@ -163,7 +167,7 @@ class PetController(QObject):
 
     def _refresh_bounds(self, *_):
         self._screen = self._screen_at(self.behavior.x, self.behavior.y)
-        if self._anchor is not None:
+        if self.link.anchor is not None:
             self._poll_window()
         else:
             self.behavior.set_bounds(self._bounds())
@@ -190,7 +194,7 @@ class PetController(QObject):
             return QPoint(x, top_limit), y - top_limit
         return QPoint(x, y), 0
 
-    # ---- X11 窗口联动 ----
+    # ---- 窗口联动 ----
 
     def _list_windows(self):
         if not self.tracker.available:
@@ -201,104 +205,44 @@ class PetController(QObject):
                 ignore.add(int(aux.winId()))
         return self.tracker.list_windows(ignore, self._screen.devicePixelRatio())
 
-    def _attach(self, anchor: Anchor, x: float, y: float, facing: int, win_left: float, top_bounds=None):
-        self._anchor = anchor
-        self._anchor_win_left = win_left
-        if anchor.edge == "top":
-            left, right, ground = top_bounds
-            min_top = min(self._screen.availableGeometry().top(), ground)
-            self.behavior.land_on(x, y, Bounds(left, right, ground, min_top))
-        else:
-            self.behavior.cling(x, y, facing)
-        if self.window.isVisible():
-            self._win_timer.start(WINDOW_POLL_MS)
-
-    def _detach(self):
-        if self._anchor is None:
-            return
-        self._anchor = None
-        self._win_timer.stop()
-        self.behavior.set_bounds(self._bounds())
-        if self.behavior.state is State.CLING:
-            self.behavior.uncling()
+    def _geometry(self) -> PetGeometry:
+        return PetGeometry(
+            side=self.side,
+            seam=self.sprites.seam_for(self.side),
+            top_pad=self.sprites.top_pad_for(self.side),
+            screen=self._screen_rect(),
+            bounds=self._bounds(),
+        )
 
     def _poll_window(self):
-        if self._anchor is None or self.behavior.state in (State.DRAG, State.JUMP):
-            return
-        wins = self._list_windows()
-        top_pad = self.sprites.top_pad_for(self.side)
-        resolved = resolve_anchor(
-            wins, self._anchor, self.side, self.sprites.seam_for(self.side), self._screen_rect(), top_pad
-        )
-        if resolved is None:
-            self._detach()
-            if self.behavior.state is State.FALL:
-                self._fall_windows = wins
-            self._sync()
-            return
-        win = next(w for w in wins if w.wid == self._anchor.wid)
-        if resolved.edge == "top":
-            left, right, ground = resolved.top_bounds
-            dx = resolved.x - self.behavior.x
-            min_top = min(self._screen.availableGeometry().top(), ground)
-            self.behavior.bounds = Bounds(left, right, ground, min_top)
-            self.behavior.x = resolved.x
-            self.behavior.y = resolved.y
-            self.behavior.target_x = min(max(self.behavior.target_x + dx, left), right)
-            self._anchor_win_left = win.rect.left
-            self._anchor.offset = self.behavior.x - win.rect.left
-        else:
-            self.behavior.x = resolved.x
-            self.behavior.y = resolved.y
-            self.behavior.facing = resolved.facing
-            self._anchor.offset = self.behavior.y - win.rect.top
+        now = time.monotonic()
+        if self.link.poll():
+            self._last_follow = now
+        interval = FOLLOW_POLL_MS if now - self._last_follow < 1.0 else WINDOW_POLL_MS
+        if self._win_timer.interval() != interval:
+            self._win_timer.setInterval(interval)
         self._sync()
 
     def try_window_jump(self, force_announce: bool = False) -> bool:
-        """尝试向附近另一个可见窗口的顶边发起抛物线跳跃。"""
+        """跳到附近窗口的顶边。force_announce 表示用户主动点的，跳不了要说明原因。"""
+        focus = self.companion.pomodoro_phase == "focus"
+        if not force_announce and (not self.settings.window_jump or focus):
+            return False
+        reason = ""
         if not (self.settings.window_snap and self.tracker.available):
-            return False
-        if not force_announce and (not self.settings.window_jump or self.companion.pomodoro_phase == "focus"):
-            return False
-        if self.behavior.state not in (State.IDLE, State.WALK, State.SLEEP):
-            return False
-        wins = self._list_windows()
-        cur_wid = self._anchor.wid if self._anchor is not None else None
-        top_pad = self.sprites.top_pad_for(self.side)
-        target = find_jump_target(wins, cur_wid, self.behavior.x, self.behavior.y, self.side, self._screen_rect(), top_pad)
-        if target is None:
+            reason = "先在“窗口互动”里打开吸附，我才能跳哦"
+        elif self.behavior.state in (State.DRAG, State.FALL, State.JUMP):
+            reason = "等我站稳再跳～"
+        elif not self.link.jump():
+            reason = "附近没有可跳上去的悬浮窗口哦～"
+        if reason:
             if force_announce:
-                self.say("附近没有可跳上去的悬浮窗口哦～", ms=2200)
+                self.say(reason, ms=2200)
             return False
-        anchor, land_x, land_y, top_bounds, win_left = target
-        left, right, ground = top_bounds
-        min_top = min(self._screen.availableGeometry().top(), ground)
-        new_bounds = Bounds(left, right, ground, min_top)
-        dist = abs(land_x - self.behavior.x)
-        arc = min(105.0, max(55.0, dist * 0.28))
-        duration = min(0.65, max(0.42, 0.35 + dist / 800.0))
-
-        self._anchor = None
-        self._win_timer.stop()
-        self._pending_jump = (anchor, win_left)
-        self.behavior.jump_to(land_x, land_y, new_bounds, duration=duration, arc=arc)
         if force_announce or random.random() < 0.45:
             self.say(self.companion.lines.pick(JUMP_LINES), ms=1800)
+        self._sync()
         return True
-
-    def _finish_jump_landing(self):
-        if self._pending_jump is None:
-            return
-        anchor, _ = self._pending_jump
-        self._pending_jump = None
-        wins = self._list_windows()
-        top_pad = self.sprites.top_pad_for(self.side)
-        resolved = resolve_anchor(wins, anchor, self.side, self.sprites.seam_for(self.side), self._screen_rect(), top_pad)
-        if resolved is not None:
-            win = next(w for w in wins if w.wid == anchor.wid)
-            self._attach(anchor, resolved.x, resolved.y, self.behavior.facing, win.rect.left, resolved.top_bounds)
-        else:
-            self.behavior.set_bounds(self._bounds())
 
     # ---- 主循环与后台轮询 ----
 
@@ -319,22 +263,22 @@ class PetController(QObject):
 
         st = self.behavior.state
         prev_pomo = self.companion.pomodoro_phase
+        elapsed, self._last_bg = now - self._last_bg, now
         events = self.companion.tick(
-            BG_POLL_MS / 1000.0,
+            elapsed,
             sleeping=(st is State.SLEEP),
             active=(st in (State.WALK, State.JUMP, State.REACT)),
         )
-        for ev in events:
-            if self.window.isVisible():
-                self.sound.play("chime")
-                if ev.kind == "pomodoro_focus_done":
-                    self.behavior.celebrate()
-                    self.emit_particles("star", 6)
-                    self.say(ev.message, ms=4500)
-                else:
-                    self.say(ev.message, ms=4000)
+        self.behavior.sleep_after = Behavior.SLEEP_AFTER / (3 if self.companion.is_tired else 1)
+        if any(ev.kind == "pomodoro_focus_done" for ev in events) and self.window.isVisible():
+            self.behavior.celebrate()
+            self.emit_particles("star", 6)
+        due = self.reminders.pop_due(datetime.datetime.now())
+        self.notify([ev.message for ev in events] + due)
         if prev_pomo != "off" or events:
             self.status_changed.emit()
+        if due or now - self._last_save >= AUTOSAVE_SEC:
+            self.save()
 
         self._sys_sample_ticks += 1
         if self._sys_sample_ticks >= 5:
@@ -350,24 +294,7 @@ class PetController(QObject):
         prev_y = self.behavior.y
         self.behavior.update(dt)
 
-        if self.behavior.just_landed_jump:
-            self._finish_jump_landing()
-        elif self._anchor is not None and self._anchor.edge == "top":
-            self._anchor.offset = self.behavior.x - self._anchor_win_left
-        elif self.behavior.state is State.FALL and self.settings.window_snap and self._fall_windows:
-            top_pad = self.sprites.top_pad_for(self.side)
-            hit = find_landing_top(
-                self._fall_windows, self.behavior.x, prev_y, self.behavior.y, self.side, self._screen_rect(), top_pad
-            )
-            if hit is not None:
-                anchor, sx, sy = hit
-                resolved = resolve_anchor(
-                    self._fall_windows, anchor, self.side, self.sprites.seam_for(self.side), self._screen_rect(), top_pad
-                )
-                if resolved is not None:
-                    win = next(w for w in self._fall_windows if w.wid == anchor.wid)
-                    self._fall_windows = []
-                    self._attach(anchor, sx, sy, self.behavior.facing, win.rect.left, resolved.top_bounds)
+        self.link.after_update(prev_y)
 
         # 光标互动（抚摸 / 追鼠标 / 靠近避让）
         cur = QCursor.pos()
@@ -435,6 +362,12 @@ class PetController(QObject):
             self._shown_frame = frame
             self.window.render_frame(clip.frames(b.facing)[frame[-1]], self.sprites.smooth, draw_dy)
 
+        if self.link.anchor is not None and self.window.isVisible():
+            if not self._win_timer.isActive():
+                self._win_timer.start(FOLLOW_POLL_MS)
+        elif self._win_timer.isActive():
+            self._win_timer.stop()
+
         interval = TICK_MS.get(b.state, TICK_MS_STILL)
         if self._timer.interval() != interval:
             self._timer.setInterval(interval)
@@ -443,6 +376,17 @@ class PetController(QObject):
         self._chat_in = random.uniform(*CHAT_INTERVAL)
         if self.window.isVisible():
             self.bubble.say(text, self.pet_visual_rect(), self._screen.availableGeometry(), ms=ms)
+
+    def notify(self, messages: list[str]):
+        """重要提醒：宠物可见时用气泡，隐藏时发系统通知，并在重新出现时补说一遍。"""
+        if not messages:
+            return
+        if self.window.isVisible():
+            self.sound.play("chime")
+            self.say("\n".join(messages), ms=6000)
+        else:
+            self._missed = (self._missed + messages)[-3:]
+            self.notified.emit("\n".join(messages))
 
     def emit_particles(self, kind: str, count: int = 4):
         if self.window.isVisible():
@@ -454,15 +398,16 @@ class PetController(QObject):
         if shown:
             self._last_tick = time.monotonic()
             self._timer.start()
-            if self._anchor is not None:
-                self._win_timer.start(WINDOW_POLL_MS)
+            if self.link.anchor is not None:
+                self._poll_window()  # 隐藏期间窗口可能已移动或关闭
+            missed, self._missed = self._missed, []
+            self.notify(missed)
         else:
             self._timer.stop()
             self._win_timer.stop()
             self.bubble.hide()
             self.effects.clear()
-            self._pending_jump = None
-            self._detach()
+            self.link.cancel_jump()
             self.behavior.release()
         self.status_changed.emit()
 
@@ -494,41 +439,41 @@ class PetController(QObject):
         self._sync()
 
     def _on_drag_start(self):
-        self._pending_jump = None
-        self._detach()
+        self.link.start_drag()
         self.behavior.start_drag()
+        self._drag_trail.clear()
         self.bubble.hide()
         self.effects.clear()
         self._sync()
 
     def _on_drag_move(self, pos: QPoint):
+        self._drag_trail.append((time.monotonic(), pos.x(), pos.y()))
         self.behavior.drag_to(pos.x() - self.side // 2, pos.y() - round(self.side * self.sprites.drag_anchor_y))
         self._sync()
 
+    def _throw_velocity(self) -> tuple[float, float]:
+        """松手前约 0.1 秒的平均速度；停顿后再松手视为没有甩。"""
+        now = time.monotonic()
+        recent = [p for p in self._drag_trail if now - p[0] <= 0.1]
+        if len(recent) < 2 or recent[-1][0] - recent[0][0] < 0.01:
+            return 0.0, 0.0
+        (t0, x0, y0), (t1, x1, y1) = recent[0], recent[-1]
+        return (x1 - x0) / (t1 - t0), (y1 - y0) / (t1 - t0)
+
     def _on_drag_end(self):
         self._screen = self._screen_at(self.behavior.x, self.behavior.y)
+        vx, vy = self._throw_velocity() if self.settings.gravity else (0.0, 0.0)
+        thrown = (vx * vx + vy * vy) ** 0.5 >= THROW_SPEED
         if self.settings.window_snap and self.tracker.available:
-            wins = self._list_windows()
-            top_pad = self.sprites.top_pad_for(self.side)
-            snap = find_snap_anchor(
-                wins, self.behavior.x, self.behavior.y, self.side,
-                self.sprites.seam_for(self.side), self._screen_rect(), top_pad=top_pad,
-            )
-            if snap is not None:
-                anchor, sx, sy, facing = snap
-                resolved = resolve_anchor(
-                    wins, anchor, self.side, self.sprites.seam_for(self.side), self._screen_rect(), top_pad
-                )
-                if resolved is not None:
-                    win = next(w for w in wins if w.wid == anchor.wid)
-                    self._attach(anchor, resolved.x, resolved.y, facing, win.rect.left, resolved.top_bounds)
-                    if anchor.is_side:
-                        self.say(self.companion.lines.pick(CLING_LINES))
-                    self._sync()
-                    return
-            self._fall_windows = wins
+            if thrown:
+                self.link.prepare_fall()  # 用力甩出去时不就近吸附，但仍可落在窗口上
+            elif self.link.snap():
+                if self.link.anchor.is_side:
+                    self.say(self.companion.lines.pick(CLING_LINES))
+                self._sync()
+                return
         self.behavior.set_bounds(self._bounds())
-        self.behavior.release()
+        self.behavior.release(vx, vy)
         self._sync()
 
     def _on_files_dropped(self, paths: list[str]):
@@ -543,6 +488,10 @@ class PetController(QObject):
 
     def show(self):
         self.window.show()
+
+    @property
+    def user_hidden(self) -> bool:
+        return self._user_hidden
 
     def set_user_hidden(self, hidden: bool):
         self._user_hidden = hidden
@@ -567,9 +516,11 @@ class PetController(QObject):
             self.behavior.wake()
             self.say(self.companion.lines.pick(WAKE_LINES))
         else:
-            self._detach()
+            if self.link.anchor is not None and self.link.anchor.is_side:
+                self.link.detach()  # 扒在侧边没法睡；趴在顶边可以原地睡
             self.behavior.nap()
-            self.say("好困呀，小睡一会儿…", ms=2000)
+            asleep = self.behavior.state is State.SLEEP
+            self.say("好困呀，小睡一会儿…" if asleep else "等我站稳再睡～", ms=2000)
         self.status_changed.emit()
         self._sync()
 
@@ -577,28 +528,40 @@ class PetController(QObject):
         """一键召回到主屏幕中下方，防止多屏或角落里找不到。"""
         if self._user_hidden:
             self.set_user_hidden(False)
-        self._detach()
+        self.link.cancel()
         self._screen = QGuiApplication.primaryScreen()
         area = self._screen.availableGeometry()
-        self.behavior.bounds = self._bounds()
-        self.behavior.x = area.center().x() - self.side // 2
-        self.behavior.y = area.bottom() + 1 - self.side
-        self.behavior.target_x = self.behavior.x
-        self.behavior._enter(State.IDLE)
+        x, y = area.center().x() - self.side // 2, area.bottom() + 1 - self.side
+        self.behavior.land_on(x, y, self._bounds())
         self.emit_particles("star", 4)
         self.say("我回来啦～")
         self._sync()
         self.save()
 
-    def toggle_pomodoro(self):
-        if self.companion.pomodoro_phase == "off":
-            self.companion.start_pomodoro()
-            self.sound.play("chime")
-            self.say("25 分钟番茄钟开始！我安静陪你专注～", ms=3200)
-        else:
-            self.companion.cancel_pomodoro()
-            self.say("番茄钟已取消", ms=2000)
+    def start_pomodoro(self, focus: int, rest: int):
+        self.companion.start_pomodoro(focus, rest)
+        self.sound.play("chime")
+        self.say(f"{focus} 分钟番茄钟开始！我安静陪你专注～", ms=3200)
         self.status_changed.emit()
+
+    def cancel_pomodoro(self):
+        self.companion.cancel_pomodoro()
+        self.say("番茄钟已取消", ms=2000)
+        self.status_changed.emit()
+
+    def add_reminder_in(self, minutes: int, message: str):
+        self._reminder_added(self.reminders.add_in(minutes, message, datetime.datetime.now()))
+
+    def add_reminder_at(self, at: datetime.time, message: str, daily: bool):
+        self._reminder_added(self.reminders.add_at(at, message, daily, datetime.datetime.now()))
+
+    def _reminder_added(self, reminder):
+        self.say(f"记住啦！{reminder.label(datetime.datetime.now())}", ms=3200)
+        self.save()
+
+    def remove_reminder(self, reminder):
+        self.reminders.remove(reminder)
+        self.save()
 
     def set_reminder_minutes(self, minutes: int):
         self.settings.reminder_minutes = minutes
@@ -608,9 +571,13 @@ class PetController(QObject):
     def set_mode(self, mode: str):
         self.settings.mode = mode
         self.cursor.reset()
-        self.behavior.set_walking_enabled(mode == "free")
+        self._apply_mode()
         self._sync()
         self.save()
+
+    def _apply_mode(self):
+        self.behavior.set_walking_enabled(self.settings.mode == "free")
+        self.behavior.auto_wake = self.settings.mode != "still"
 
     def _resize_keeping_feet(self, new_side: int):
         old = self.side
@@ -618,7 +585,7 @@ class PetController(QObject):
         self.behavior.x += (old - self.side) / 2
         self.behavior.y += old - self.side
         self.window.setFixedSize(self.side, self.side)
-        if self._anchor is not None:
+        if self.link.anchor is not None:
             self._poll_window()
         else:
             self.behavior.set_bounds(self._bounds())
@@ -635,11 +602,17 @@ class PetController(QObject):
         if sid == self.sprites.id or sid not in self._skin_paths:
             return
         if sid not in self._skin_cache:
-            self._skin_cache[sid] = SpriteSet(self._skin_paths[sid])
+            try:
+                self._skin_cache[sid] = SpriteSet(self._skin_paths[sid])
+            except SKIN_ERRORS as e:
+                print(f"外观 {sid} 加载失败：{e}", file=sys.stderr)
+                self.say("这套外观的素材有问题，换不上…")
+                self.sprites_changed.emit(self.sprites)  # 让菜单勾选回到当前外观
+                return
         sprites = self._skin_cache[sid]
         self.sprites = sprites
         self.settings.skin = sprites.id
-        self.behavior.react_time = sprites.clips["react"].duration
+        self.behavior.react_time = sprites.clip_for("react").duration
         self._shown_mask = None
         self._shown_frame = None
         self._resize_keeping_feet(sprites.side_for(self.scale))
@@ -652,14 +625,14 @@ class PetController(QObject):
         self.settings.gravity = enabled
         self.behavior.set_gravity(enabled)
         if self.behavior.state is State.FALL and self.settings.window_snap:
-            self._fall_windows = self._list_windows()
+            self.link.prepare_fall()
         self._sync()
         self.save()
 
     def set_window_snap(self, enabled: bool):
         self.settings.window_snap = enabled
         if not enabled:
-            self._detach()
+            self.link.cancel()
         self._sync()
         self.save()
 
@@ -673,6 +646,17 @@ class PetController(QObject):
             self._fullscreen_hidden = False
             if not self._user_hidden:
                 self.window.show()
+        self.save()
+
+    def set_opacity(self, percent: int):
+        self.settings.opacity = percent
+        self.window.setWindowOpacity(percent / 100)
+        self.save()
+
+    def set_click_through(self, enabled: bool):
+        self.settings.click_through = enabled
+        self.window.set_click_through(enabled)
+        self.status_changed.emit()
         self.save()
 
     def set_sound_enabled(self, enabled: bool):
@@ -695,7 +679,9 @@ class PetController(QObject):
         self.settings.hunger = self.companion.hunger_int
         self.settings.energy = self.companion.energy_int
         self.settings.first_seen = self.companion.first_seen
+        self.settings.reminders = self.reminders.dump()
         self.settings.save()
+        self._last_save = time.monotonic()
 
     def shutdown(self):
         self._bg_timer.stop()

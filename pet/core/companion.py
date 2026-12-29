@@ -303,6 +303,10 @@ class CompanionTracker:
         return self.hunger < 30.0
 
     @property
+    def is_tired(self) -> bool:
+        return self.energy < 40.0
+
+    @property
     def days_together(self) -> int:
         try:
             start = datetime.date.fromisoformat(self.first_seen)
@@ -371,6 +375,8 @@ class CompanionTracker:
             return "打盹中"
         if self.is_hungry:
             return "有点饿"
+        if self.is_tired:
+            return "有点困"
         if self._clock < self._mood_boost_until:
             return "超开心"
         if self.affection >= 30:
@@ -381,7 +387,7 @@ class CompanionTracker:
         pomo = self.pomodoro_label()
         if pomo:
             return f"{skin_name} · {pomo}"
-        return f"{skin_name} · {self.mood(sleeping)} · 饱食 {self.hunger_int}% · 亲密度 {self.affection}"
+        return f"{skin_name} · {self.mood(sleeping)} · 饱食 {self.hunger_int}% · 精力 {self.energy_int}% · 亲密度 {self.affection}"
 
     def tick(self, dt: float, sleeping: bool = False, active: bool = False) -> list[CompanionEvent]:
         self._clock += dt
@@ -392,7 +398,7 @@ class CompanionTracker:
         elif active:
             self.energy = max(20.0, self.energy - dt * (1.2 / 60.0))
         else:
-            self.energy = min(100.0, self.energy + dt * (0.4 / 60.0))
+            self.energy = max(20.0, self.energy - dt * (0.3 / 60.0))
 
         events: list[CompanionEvent] = []
         if self.pomodoro_phase != "off":
@@ -402,7 +408,7 @@ class CompanionTracker:
                     self.pomodoro_phase = "break"
                     self.pomodoro_remaining = self._break_seconds
                     self.on_interact(5)
-                    events.append(CompanionEvent("pomodoro_focus_done", "番茄钟完成！休息 5 分钟吧～"))
+                    events.append(CompanionEvent("pomodoro_focus_done", f"番茄钟完成！休息 {self._break_seconds / 60:g} 分钟吧～"))
                 else:
                     self.pomodoro_phase = "off"
                     self.pomodoro_remaining = 0.0

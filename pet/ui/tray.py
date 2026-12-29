@@ -1,15 +1,17 @@
 """托盘图标与分级菜单。右键点宠物和点击托盘弹出同一个菜单。"""
 
+import datetime
 import sys
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QActionGroup, QIcon, QPixmap
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from ..config import MODES, REMINDER_OPTIONS, SCALES, autostart_enabled, set_autostart
+from ..config import MODES, OPACITIES, REMINDER_OPTIONS, SCALES, USER_SKINS_DIR, autostart_enabled, set_autostart
 from ..controller import PetController
 from ..core.behavior import State
 from .animation import SpriteSet
+from .reminder_dialog import ReminderDialog
 
 
 class Tray:
@@ -34,7 +36,7 @@ class Tray:
         action_menu.addAction("召回到屏幕中央").triggered.connect(controller.recenter)
 
         self.toggle = self.menu.addAction("隐藏")
-        self.toggle.triggered.connect(lambda: controller.set_user_hidden(not controller._user_hidden))
+        self.toggle.triggered.connect(lambda: controller.set_user_hidden(not controller.user_hidden))
 
         # 互动模式
         mode_menu = self.menu.addMenu("互动模式")
@@ -47,8 +49,17 @@ class Tray:
 
         # 专注与提醒
         focus_menu = self.menu.addMenu("专注与提醒")
-        self.pomo_action = focus_menu.addAction("开始番茄钟（25 分钟）")
-        self.pomo_action.triggered.connect(controller.toggle_pomodoro)
+        self.pomo_starts = []
+        for focus, rest in ((25, 5), (50, 10)):
+            act = focus_menu.addAction(f"开始番茄钟（{focus} + {rest} 分钟）")
+            act.triggered.connect(lambda _=False, f=focus, r=rest: controller.start_pomodoro(f, r))
+            self.pomo_starts.append(act)
+        self.pomo_cancel = focus_menu.addAction("取消番茄钟")
+        self.pomo_cancel.triggered.connect(controller.cancel_pomodoro)
+        focus_menu.addSeparator()
+        focus_menu.addAction("新建提醒…").triggered.connect(self._new_reminder)
+        self.reminder_menu = focus_menu.addMenu("待办提醒")
+        self.reminder_menu.aboutToShow.connect(self._fill_reminders)
         focus_menu.addSeparator()
         self.reminder_group = QActionGroup(self.menu)
         for mins, label in REMINDER_OPTIONS.items():
@@ -76,14 +87,17 @@ class Tray:
         win_menu.addAction(self.gravity)
 
         # 表现与偏好
-        if len(controller.skins) > 1:
-            skin_menu = self.menu.addMenu("外观")
-            self.skin_group = QActionGroup(self.menu)
-            for sid, label, _ in controller.skins:
-                act = self._checkable(label, sid == controller.sprites.id)
-                act.triggered.connect(lambda _=False, s=sid: controller.switch_skin(s))
-                self.skin_group.addAction(act)
-                skin_menu.addAction(act)
+        skin_menu = self.menu.addMenu("外观")
+        self.skin_group = QActionGroup(self.menu)
+        self.skin_actions = {}
+        for sid, label, _ in controller.skins:
+            act = self._checkable(label, sid == controller.sprites.id)
+            act.triggered.connect(lambda _=False, s=sid: controller.switch_skin(s))
+            self.skin_group.addAction(act)
+            self.skin_actions[sid] = act
+            skin_menu.addAction(act)
+        skin_menu.addSeparator()
+        skin_menu.addAction("打开自定义外观文件夹（重启生效）").triggered.connect(self._open_skins)
 
         sizes = self.menu.addMenu("大小")
         self.size_group = QActionGroup(self.menu)
@@ -93,7 +107,19 @@ class Tray:
             self.size_group.addAction(act)
             sizes.addAction(act)
 
+        opacity_menu = self.menu.addMenu("透明度")
+        self.opacity_group = QActionGroup(self.menu)
+        for percent, label in OPACITIES.items():
+            act = self._checkable(label, percent == controller.settings.opacity)
+            act.triggered.connect(lambda _=False, p=percent: controller.set_opacity(p))
+            self.opacity_group.addAction(act)
+            opacity_menu.addAction(act)
+
         pref_menu = self.menu.addMenu("偏好设置")
+        self.click_through = self._checkable("鼠标穿透（从托盘关闭）", controller.settings.click_through)
+        self.click_through.triggered.connect(controller.set_click_through)
+        pref_menu.addAction(self.click_through)
+
         self.sound_action = self._checkable("柔和音效提示", controller.settings.sound_enabled)
         self.sound_action.toggled.connect(controller.set_sound_enabled)
         pref_menu.addAction(self.sound_action)
@@ -110,7 +136,9 @@ class Tray:
         self.menu.addAction("退出").triggered.connect(QApplication.quit)
 
         controller.menu_requested.connect(self._popup)
-        controller.sprites_changed.connect(self._update_icon)
+        controller.sprites_changed.connect(self._on_sprites_changed)
+        controller.notified.connect(self._notify)
+        self.menu.aboutToShow.connect(self._refresh_status)
         controller.status_changed.connect(self._refresh_status)
 
         self.icon = QSystemTrayIcon(self._make_icon(controller.sprites))
@@ -123,20 +151,54 @@ class Tray:
         pm = QPixmap.fromImage(sprites.clips["idle"].right[0]).scaled(64, 64, Qt.AspectRatioMode.KeepAspectRatio, mode)
         return QIcon(pm)
 
-    def _update_icon(self, sprites: SpriteSet):
+    def _on_sprites_changed(self, sprites: SpriteSet):
         self.icon.setIcon(self._make_icon(sprites))
+        if sprites.id in self.skin_actions:
+            self.skin_actions[sprites.id].setChecked(True)
+
+    def _notify(self, text: str):
+        self.icon.showMessage("桌面宠物提醒", text, self.icon.icon(), 10000)
+
+    def _new_reminder(self):
+        dialog = ReminderDialog()
+        if dialog.exec():
+            if dialog.use_countdown.isChecked():
+                self.ctrl.add_reminder_in(dialog.minutes.value(), dialog.message.text())
+            else:
+                self.ctrl.add_reminder_at(dialog.clock_time(), dialog.message.text(), dialog.daily.isChecked())
+
+    def _fill_reminders(self):
+        self.reminder_menu.clear()
+        now = datetime.datetime.now()
+        for reminder in self.ctrl.reminders.items:
+            act = self.reminder_menu.addAction(f"删除：{reminder.label(now)}")
+            act.triggered.connect(lambda _=False, r=reminder: self.ctrl.remove_reminder(r))
+        if not self.ctrl.reminders.items:
+            self.reminder_menu.addAction("（还没有提醒）").setEnabled(False)
+
+    def _open_skins(self):
+        try:
+            USER_SKINS_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            print(f"无法创建外观文件夹：{e}", file=sys.stderr)
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(USER_SKINS_DIR)))
 
     def _refresh_status(self, *_):
         c = self.ctrl
         sleeping = c.behavior.state is State.SLEEP
         summary = c.companion.status_summary(c.sprites.name, sleeping=sleeping)
         self.status_action.setText(summary)
-        self.toggle.setText("显示" if c._user_hidden else "隐藏")
+        self.toggle.setText("显示" if c.user_hidden else "隐藏")
         self.nap_action.setText("叫醒小猫" if sleeping else "哄睡 / 打个盹")
-        if c.companion.pomodoro_phase == "off":
-            self.pomo_action.setText("开始番茄钟（25 分钟）")
-        else:
-            self.pomo_action.setText(f"取消番茄钟（{c.companion.pomodoro_label()}）")
+        running = c.companion.pomodoro_phase != "off"
+        for act in self.pomo_starts:
+            act.setVisible(not running)
+        self.pomo_cancel.setVisible(running)
+        self.pomo_cancel.setText(f"取消番茄钟（{c.companion.pomodoro_label()}）")
+        self.click_through.setChecked(c.settings.click_through)
+        # 没有托盘时开启穿透就再也点不到菜单了
+        self.click_through.setEnabled(c.settings.click_through or QSystemTrayIcon.isSystemTrayAvailable())
         if hasattr(self, "icon"):
             self.icon.setToolTip(summary)
 
