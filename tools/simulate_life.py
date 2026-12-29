@@ -23,6 +23,7 @@ PLAYERS = {
     "只专心读书": {"plan": [(480, "class")], "care_every": 1, "categories": ("int", "str", "cha")},  # 没钱时才去打工,
     "只打工": {"plan": [(480, "work")], "care_every": 1, "categories": ()},
     "均衡发展": {"plan": [(240, "class"), (120, "work"), (120, "idle")], "care_every": 1, "categories": ("int", "str", "cha")},
+    "劳逸结合": {"plan": [(60, "play"), (240, "class"), (120, "work"), (60, "idle")], "care_every": 1, "categories": ("int", "str", "cha")},
     "经常忘喂": {"plan": [(240, "class"), (120, "work"), (120, "idle")], "care_every": 3 * DAY_MINUTES, "categories": ("int",)},
 }
 
@@ -66,10 +67,16 @@ def best_job(life: Life) -> str | None:
     return max(options, key=life.wage, default=None)
 
 
+def pick_play(life: Life) -> str | None:
+    """留够 100 元宝过日子，其余挑最贵的玩。"""
+    options = [p for p, v in C.PLAYS.items() if not life.play_blocked(p) and (not v.price or life.coins - v.price >= 100)]
+    return max(options, key=lambda p: C.PLAYS[p].price, default=None)
+
+
 def simulate(name: str, player: dict, days: int, seed: int = 1) -> dict:
     life = Life(random.Random(seed), START)
     result = {"first": None, "all": None, "sick": 0, "sick_min": 0, "earned": 0, "spent": [0], "min_coins": life.coins,
-              "stuck_min": 0, "coins_at": {}}
+              "happy_min": 0, "coins_at": {}}
     wanted = player["categories"]
     for day in range(days):
         today = START + datetime.timedelta(days=day)
@@ -95,6 +102,8 @@ def simulate(name: str, player: dict, days: int, seed: int = 1) -> dict:
                         job = best_job(life)  # 没钱交学费时先去打工
                         if job and not all(life.diplomas[a] == len(C.STAGES) for a in wanted):
                             life.start_work(job)
+                elif what == "play" and (play := pick_play(life)):
+                    life.start_play(play)
                 elif what == "work" and (job := best_job(life)):
                     life.start_work(job)
             sleeping = not life.activity and (tired or minute % 7 < 4)
@@ -102,6 +111,7 @@ def simulate(name: str, player: dict, days: int, seed: int = 1) -> dict:
             events = life.tick(STEP, sleeping=sleeping, today=today)
             result["sick"] += sum(e.kind == "sick" for e in events)
             result["sick_min"] += life.stats.sick > 0
+            result["happy_min"] += life.stats.happy
             result["earned"] += life.coins - coins if any(e.kind == "paid" for e in events) else 0
             result["min_coins"] = min(result["min_coins"], life.coins)
         if result["first"] is None and any(v == len(C.STAGES) for v in life.diplomas.values()):
@@ -124,6 +134,7 @@ def main():
         print(f"   元宝余额：{'，'.join(f'第{d}天 {c}' for d, c in r['coins_at'].items())}；最低 {r['min_coins']}")
         print(f"   打工累计挣 {r['earned']}，商店花掉 {r['spent'][0]}")
         print(f"   生病 {r['sick']} 次，带病时间占 {r['sick_min'] / (days * DAY_MINUTES):.1%}")
+        print(f"   玩了 {sum(life.plays.values())} 次，心情好的时间占 {r['happy_min'] / (days * DAY_MINUTES):.0%}")
         print(f"   学历 {life.diplomas}，能力 {life.abilities}")
 
 

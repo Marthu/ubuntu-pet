@@ -175,6 +175,7 @@ DIRTY_LINES = ["浑身痒痒的…帮我梳梳毛嘛", "想洗个澡了～"]
 SICK_LINES = ["阿嚏！…好难受", "头晕晕的，想吃药…", "没力气了…让我睡会儿"]
 STUDY_LINES = ["这道题有点难…", "我在认真听讲哦", "偷偷打个哈欠～"]
 WORK_LINES = ["加油挣罐头钱！", "再干一会儿就下班啦", "打工猫，打工魂～"]
+BORED_LINES = ["好想出去玩呀…", "陪我玩会儿嘛～", "我们去逛公园好不好？"]
 HUNGRY_LINES = ["肚子咕噜噜叫了，想吃小鱼干～", "有点饿啦，能喂点零食吗？"]
 CHASE_CAUGHT_LINES = ["抓到光标啦！", "喵！抓住你了～", "嘿嘿，追上啦！"]
 JUMP_LINES = ["起飞！", "跳过来啦～", "换个窗台晒太阳"]
@@ -251,6 +252,7 @@ class ContextLines:
         hungry: bool = False,
         sick: bool = False,
         uncomfortable: bool = False,
+        bored: bool = False,
     ) -> str:
         if sick and self.rng.random() < 0.6:
             return self.pick(SICK_LINES)
@@ -258,6 +260,8 @@ class ContextLines:
             return self.pick(DIRTY_LINES)
         if hungry and self.rng.random() < 0.45:
             return self.pick(HUNGRY_LINES)
+        if bored and self.rng.random() < 0.45:
+            return self.pick(BORED_LINES)
         now = now or datetime.datetime.now()
         cat = classify_app(wm_class)
         tb = time_bucket(now.hour, now.minute)
@@ -374,7 +378,8 @@ class CompanionTracker:
             return f"哇，一次给我看 {len(paths)} 个文件！先看看「{name}」～"
         return FILE_REACTIONS[cat].format(name=name)
 
-    def mood(self, sleeping: bool = False, hungry: bool = False, tired: bool = False, sick: bool = False) -> str:
+    def mood(self, sleeping: bool = False, hungry: bool = False, tired: bool = False, sick: bool = False,
+             bored: bool = False) -> str:
         if sick:
             return "不舒服"
         if self.pomodoro_phase == "focus":
@@ -385,6 +390,8 @@ class CompanionTracker:
             return "有点饿"
         if tired:
             return "有点困"
+        if bored:
+            return "想出去玩"
         if self._clock < self._mood_boost_until:
             return "超开心"
         if self.affection >= 30:

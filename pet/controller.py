@@ -339,7 +339,8 @@ class PetController(QObject):
             if self._chat_in <= 0:
                 stats = self.life.model.stats
                 self.say(self.life.chatter() if working else self.companion.lines.random_chat(
-                    self._active_app, hungry=stats.hungry, sick=self.life.sick, uncomfortable=stats.uncomfortable
+                    self._active_app, hungry=stats.hungry, sick=self.life.sick, uncomfortable=stats.uncomfortable,
+                    bored=stats.bored,
                 ))
             if self.settings.mode == "free" and self.settings.window_jump and not working:
                 self._jump_in -= dt
@@ -367,6 +368,7 @@ class PetController(QObject):
             if act.kind == "pet":
                 self.sound.play("purr")
                 self.emit_particles("heart", 4)
+                self.life.model.stats.change(mood=1)
                 self.say(self.companion.pet())
                 self.status_changed.emit()
             elif act.kind == "chase_caught":
@@ -692,7 +694,7 @@ class PetController(QObject):
             b.celebrate()
             self.emit_particles("star", 4)
             self.say(self.companion.catch_yarn(), ms=1800)
-            self.life.model.stats.change(energy=-1)
+            self.life.model.stats.change(energy=-1, mood=2)
             self.status_changed.emit()
         elif b.state is State.IDLE and abs(dx) > self.side * 0.25:
             b.facing = 1 if dx > 0 else -1

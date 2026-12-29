@@ -1,4 +1,4 @@
-"""把养成规则接到桌面上：上课打工的开始与暂停、使用物品、提示、进度牌和生病表现。"""
+"""把养成规则接到桌面上：上课、打工、游玩的开始与暂停、使用物品、提示、进度牌和生病表现。"""
 
 import math
 
@@ -9,7 +9,7 @@ from .core.life.life import Event, Life
 from .core.life.stats import SICK_NAMES
 from .ui.desk import StatusTag
 
-IMPORTANT = {"course", "graduate", "paid", "stopped", "sick", "cured"}
+IMPORTANT = {"course", "graduate", "paid", "played", "stopped", "sick", "cured"}
 PROP_STATES = (State.IDLE, State.REACT, State.DRAG)
 COMFORT_LINES = ["舒服多啦～", "香香的！", "呼噜呼噜～"]
 MEDICINE_LINES = ["苦苦的…不过舒服多了", "吃完药好多啦"]
@@ -22,6 +22,7 @@ class LifeController:
         self.pet = pet  # PetController
         self.model = life
         self.tag = StatusTag()
+        self._playing_at = ""  # 正在玩的地方，回来时用来算亲密度
 
     @property
     def busy(self) -> bool:
@@ -37,13 +38,14 @@ class LifeController:
 
     @property
     def paused(self) -> bool:
-        """玩道具或睡觉时，课和班原地不动。"""
+        """玩道具或睡觉时，手头的活动原地不动。"""
         return self.pet.playing or self.sleeping
 
     # ---- 时间推进 ----
 
     def tick(self, dt: float):
         was_busy = self.busy
+        self._playing_at = self.model.activity.key if was_busy and self.model.activity.kind == "play" else ""
         self._report(self.model.tick(dt, sleeping=self.sleeping, paused=self.pet.playing))
         self.apply_condition()
         if was_busy != self.busy:
@@ -60,6 +62,8 @@ class LifeController:
     def _report(self, events: list[Event]):
         if not events:
             return
+        if any(e.kind == "played" for e in events) and self._playing_at:
+            self.pet.companion.on_interact(C.PLAYS[self._playing_at].affection)
         text = "\n".join(e.text for e in events[-3:])
         kinds = {e.kind for e in events}
         if kinds & IMPORTANT:
@@ -71,7 +75,7 @@ class LifeController:
             self.pet.emit_particles("star", 8)
         elif kinds & {"lesson", "course", "cured"}:
             self.pet.emit_particles("star", 3)
-        elif "paid" in kinds:
+        elif kinds & {"paid", "played"}:
             self.pet.emit_particles("heart", 3)
         self.pet.status_changed.emit()
         self.pet.save()
@@ -121,9 +125,18 @@ class LifeController:
         self._started(f"去当{C.JOBS[job].name}啦，挣钱买罐头！")
         return None
 
+    def start_play(self, play: str) -> str | None:
+        error = self.model.play_blocked(play) or self._prepare()
+        if error:
+            return error
+        self.model.start_play(play)
+        self._started(f"出发，{C.PLAYS[play].name}去～")
+        return None
+
     def stop(self):
         if not self.busy:
             return
+        playing = self.model.activity.kind == "play"
         self.model.stop()
         events = self.model.drain()
         self._activity_changed()
@@ -131,12 +144,14 @@ class LifeController:
         if events:
             self._report(events)
         else:
-            self.pet.say("先下课啦，进度给你留着", ms=2200)
+            self.pet.say("玩够啦，回家～" if playing else "先下课啦，进度给你留着", ms=2200)
             self.pet.save()
 
     def chatter(self) -> str:
-        pool = STUDY_LINES if self.model.activity.kind == "class" else WORK_LINES
-        return self.pet.companion.lines.pick(pool)
+        act = self.model.activity
+        if act.kind == "play":
+            return C.PLAYS[act.key].line
+        return self.pet.companion.lines.pick(STUDY_LINES if act.kind == "class" else WORK_LINES)
 
     # ---- 商店与仓库 ----
 
@@ -207,6 +222,8 @@ class LifeController:
         act = self.model.activity
         if act is None or self.paused or self.pet.behavior.state not in PROP_STATES:
             return None
+        if act.kind == "play":
+            return act.key
         return "book" if act.kind == "class" else C.JOBS[act.key].prop
 
     def activity_label(self) -> str:
@@ -215,6 +232,8 @@ class LifeController:
             return "空闲"
         if act.kind == "work":
             return f"打工·{C.JOBS[act.key].name}"
+        if act.kind == "play":
+            return C.PLAYS[act.key].name
         stage = self.model.stage_of(act.key)
         return f"{stage.name if stage else ''}{C.COURSES[act.key].name}课"
 

@@ -81,6 +81,39 @@ JOBS = {
     "conductor": Job("指挥家", 42, "flowers", {"cha": 4, "str": 4}),
 }
 
+# ---- 游乐 ----
+
+
+@dataclass(frozen=True)
+class Play:
+    """玩耍的效果按时间慢慢给，门票在出发时付。"""
+
+    name: str
+    minutes: int
+    price: int
+    mood: int
+    line: str  # 玩的时候会说的话
+    satiety: int = 0
+    comfort: int = 0
+    energy: int = 0
+    health: int = 0
+    affection: int = 2
+    gentle: bool = False  # 生病或没力气时也能去
+
+
+PLAYS = {
+    "sunbathe": Play("晒太阳", 10, 0, 10, "暖洋洋的，眼睛都睁不开啦～", comfort=4, energy=4, gentle=True),
+    "park": Play("逛公园", 15, 0, 16, "有蝴蝶！别跑～", health=4),
+    "fishing": Play("钓鱼", 20, 5, 20, "嘘…鱼儿要上钩了", comfort=3),
+    "games": Play("玩游戏机", 15, 8, 24, "再来一局，就一局！", energy=-4),
+    "picnic": Play("野餐", 25, 14, 28, "在草地上吃东西特别香！", satiety=25, comfort=5, affection=4),
+    "movie": Play("看电影", 30, 15, 38, "嘘，正演到精彩的地方", comfort=8, affection=3),
+    "spa": Play("泡温泉", 20, 20, 28, "呼～泡得骨头都软了", comfort=40, energy=8, health=10, gentle=True),
+    "amusement": Play("逛游乐园", 40, 35, 65, "再坐一次摩天轮好不好！", energy=-10, affection=8),
+    "beach": Play("海边度假", 60, 80, 100, "海浪追着我跑，哈哈！", comfort=40, energy=30, health=20, affection=15),
+}
+FISHING_CATCH = (0, 1, 1, 2)  # 钓到几条小鱼干，等概率
+
 # ---- 商品 ----
 
 

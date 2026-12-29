@@ -14,17 +14,17 @@ from .stats import SICK_NAMES, Stats
 
 @dataclass(frozen=True)
 class Event:
-    kind: str  # lesson / course / graduate / paid / stopped / sick / cured
+    kind: str  # lesson / course / graduate / paid / played / stopped / sick / cured
     text: str
 
 
 @dataclass
 class Activity:
-    kind: str  # class / work
-    key: str  # 课程或工作的 id
+    kind: str  # class / work / play
+    key: str  # 课程、工作或游乐的 id
     continuous: bool = False  # 下课后接着上下一节
     auto: bool = False  # 跟着番茄钟开始的，番茄钟结束时一起结束
-    done: float = 0.0  # 打工已经过的秒数
+    done: float = 0.0  # 打工或游玩已经过的秒数
     earned: float = 0.0  # 打工已挣到的元宝
 
 
@@ -53,6 +53,7 @@ class Life:
         self.activity: Activity | None = None
         self.last_course = ""
         self.worked = False
+        self.plays = {p: 0 for p in C.PLAYS}  # 每个地方玩过几次
         self.affection = 0
         self.feeds = 0
         self.first_seen = today.isoformat()
@@ -70,7 +71,7 @@ class Life:
             key: getattr(self, key)
             for key in (
                 "coins", "abilities", "diplomas", "lessons", "partial", "inventory", "yogurt_left", "last_course",
-                "worked", "affection", "feeds", "first_seen", "day", "signed", "pomodoros", "today_lessons", "diary",
+                "worked", "plays", "affection", "feeds", "first_seen", "day", "signed", "pomodoros", "today_lessons", "diary",
             )
         }
         data["version"] = 1
@@ -84,12 +85,14 @@ class Life:
         life = cls(rng, today)
         data = _dict(data)
         stats = _dict(data.get("stats"))
-        for key in ("satiety", "comfort", "health", "energy"):
+        for key in ("satiety", "comfort", "health", "energy", "mood"):
             setattr(life.stats, key, float(_num(stats.get(key), getattr(life.stats, key), 0, 100)))
         life.stats.sick = int(_num(stats.get("sick"), 0, 0, 2))
         for key in ("coins", "affection", "feeds"):
             setattr(life, key, int(_num(data.get(key), getattr(life, key))))
         life.yogurt_left = int(_num(data.get("yogurt_left"), 0, 0, C.YOGURT_SPOONS))
+        for p in C.PLAYS:
+            life.plays[p] = int(_num(_dict(data.get("plays")).get(p), 0))
         for a in C.ABILITIES:
             life.abilities[a] = int(_num(_dict(data.get("abilities")).get(a), 0))
             life.diplomas[a] = int(_num(_dict(data.get("diplomas")).get(a), 0, 0, len(C.STAGES)))
@@ -128,6 +131,8 @@ class Life:
             self.activity = Activity(
                 kind, key, done=_num(saved.get("done"), 0.0, 0, C.SHIFT_SEC), earned=_num(saved.get("earned"), 0.0)
             )
+        elif kind == "play" and key in C.PLAYS:
+            self.activity = Activity(kind, key, done=_num(saved.get("done"), 0.0, 0, C.PLAYS[key].minutes * 60))
 
     # ---- 日记与事件 ----
 
@@ -217,7 +222,7 @@ class Life:
 
     def _advance_class(self, dt: float):
         course = self.activity.key
-        self.partial[course] += dt * self.stats.efficiency * self.fatigue(course)
+        self.partial[course] += dt * self.stats.pace * self.fatigue(course)
         if self.partial[course] >= C.LESSON_SEC:
             self._finish_lesson(course)
 
@@ -279,14 +284,65 @@ class Life:
         act = self.activity
         step = min(dt, C.SHIFT_SEC - act.done)
         act.done += step
-        act.earned += self.wage(act.key) * step / 3600.0 * self.stats.efficiency
+        act.earned += self.wage(act.key) * step / 3600.0 * self.stats.pace
         if act.done >= C.SHIFT_SEC:
             self.stop()
+
+    # ---- 游乐 ----
+
+    def _too_weak_to_play(self, play: str) -> str | None:
+        return None if C.PLAYS[play].gentle else self.stats.too_weak("play")
+
+    def play_blocked(self, play: str) -> str | None:
+        info = C.PLAYS[play]
+        if self.stats.sick and not info.gentle:
+            return "生病了，先晒晒太阳或泡泡温泉吧"
+        weak = self._too_weak_to_play(play)
+        if weak:
+            return weak
+        if self.coins < info.price:
+            return f"门票要 {info.price} 元宝，钱不够"
+        return None
+
+    def start_play(self, play: str) -> str | None:
+        blocked = self.play_blocked(play)
+        if blocked:
+            return blocked
+        self.stop()
+        self.coins -= C.PLAYS[play].price
+        self.activity = Activity("play", play)
+        return None
+
+    def _advance_play(self, dt: float):
+        act = self.activity
+        info = C.PLAYS[act.key]
+        total = info.minutes * 60
+        step = min(dt, total - act.done)
+        act.done += step
+        part = step / total
+        self.stats.change(
+            info.satiety * part, info.comfort * part, info.energy * part, info.health * part, info.mood * part
+        )
+        if act.done >= total:
+            self._finish_play(act.key)
+
+    def _finish_play(self, play: str):
+        info = C.PLAYS[play]
+        self.activity = None
+        text = f"{info.name}回来啦，好开心！"
+        if play == "fishing":
+            fish = self.rng.choice(C.FISHING_CATCH)
+            self.inventory["fish"] = self.count("fish") + fish
+            text = f"钓鱼回来啦，带回 {fish} 条小鱼干！" if fish else "钓鱼回来啦，鱼都跑掉了，不过很开心！"
+        self.plays[play] += 1
+        if self.plays[play] == 1:
+            self.note(f"第一次{info.name}")
+        self._emit("played", text)
 
     # ---- 当前活动 ----
 
     def stop(self, reason: str = ""):
-        """结束当前的课或班。打工按时间结算；课程进度保留。"""
+        """结束当前活动。打工按时间结算；课程进度保留；游玩提前回来不退门票。"""
         act, self.activity = self.activity, None
         if act is None:
             return
@@ -308,8 +364,11 @@ class Life:
             return 0.0, 0.0
         if act.kind == "work":
             return act.done / C.SHIFT_SEC, C.SHIFT_SEC - act.done
+        if act.kind == "play":
+            total = C.PLAYS[act.key].minutes * 60
+            return act.done / total, total - act.done
         done = self.partial.get(act.key, 0.0)
-        speed = self.stats.efficiency * self.fatigue(act.key)
+        speed = self.stats.pace * self.fatigue(act.key)
         return done / C.LESSON_SEC, (C.LESSON_SEC - done) / speed
 
     def tick(self, dt: float, sleeping: bool = False, paused: bool = False,
@@ -328,12 +387,17 @@ class Life:
         if running:
             if running.kind == "class":
                 self._advance_class(dt)
-            else:
+            elif running.kind == "work":
                 self._advance_work(dt)
+            else:
+                self._advance_play(dt)
         act = self.activity
         if act is not None and not (sleeping or paused):
-            odd = act.kind == "work" and not C.JOBS[act.key].requires
-            weak = self.stats.too_weak(act.kind, odd_job=odd)
+            if act.kind == "play":
+                weak = self._too_weak_to_play(act.key)
+            else:
+                odd = act.kind == "work" and not C.JOBS[act.key].requires
+                weak = self.stats.too_weak(act.kind, odd_job=odd)
             if weak:
                 self.stop(weak)
         return self.drain()
@@ -398,7 +462,7 @@ class Life:
         self.yogurt_left -= 1
         info = C.ITEMS["yogurt"]
         n = C.YOGURT_SPOONS
-        self.stats.change(satiety=info.satiety / n, energy=info.energy / n)
+        self.stats.change(satiety=info.satiety / n, energy=info.energy / n, mood=1)
         return True
 
     # ---- 每日奖励 ----

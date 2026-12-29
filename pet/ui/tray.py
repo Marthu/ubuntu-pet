@@ -12,6 +12,7 @@ from ..controller import PetController
 from ..core.behavior import State
 from ..core.life import catalog as C
 from .animation import SpriteSet
+from .icons import icon
 from .panel import Panel
 from .reminder_dialog import ReminderDialog
 
@@ -27,20 +28,28 @@ class Tray:
         self.status_action.setEnabled(False)
         self.menu.addSeparator()
 
-        self.menu.addAction("养成面板…").triggered.connect(lambda: self.panel.open())
+        self.menu.addAction(icon("状态"), "养成面板…").triggered.connect(lambda: self.panel.open())
         self.stop_action = self.menu.addAction("")
         self.stop_action.triggered.connect(controller.life.stop)
 
         # 投喂与快捷动作：投喂列出仓库里的食物
-        feed_menu = self.menu.addMenu("投喂零食")
+        feed_menu = self.menu.addMenu(icon("satiety"), "投喂零食")
         self.food_actions = {}
         for key, item in C.ITEMS.items():
             if item.kind == "food":
-                act = feed_menu.addAction(item.name)
+                act = feed_menu.addAction(icon(key), item.name)
                 act.triggered.connect(lambda _=False, k=key: controller.use_item(k))
                 self.food_actions[key] = act
         feed_menu.addSeparator()
-        feed_menu.addAction("去商店买…").triggered.connect(lambda: self.panel.open("商店"))
+        feed_menu.addAction(icon("商店"), "去商店买…").triggered.connect(lambda: self.panel.open("商店"))
+
+        play_menu = self.menu.addMenu(icon("游乐"), "出去玩")
+        self.play_actions = {}
+        for key, play in C.PLAYS.items():
+            price = f"{play.price} 元宝" if play.price else "免费"
+            act = play_menu.addAction(icon(key), f"{play.name}（{play.minutes} 分钟，{price}）")
+            act.triggered.connect(lambda _=False, k=key: self._start_play(k))
+            self.play_actions[key] = act
 
         action_menu = self.menu.addMenu("快捷动作")
         action_menu.addAction("跳到隔壁窗口").triggered.connect(lambda: controller.try_window_jump(force_announce=True))
@@ -174,6 +183,11 @@ class Tray:
     def _notify(self, text: str):
         self.icon.showMessage("桌面宠物提醒", text, self.icon.icon(), 10000)
 
+    def _start_play(self, play: str):
+        error = self.ctrl.life.start_play(play)
+        if error:
+            self.ctrl.say(error)
+
     def _new_reminder(self):
         dialog = ReminderDialog()
         if dialog.exec():
@@ -209,15 +223,15 @@ class Tray:
         elif c.companion.pomodoro_phase != "off":
             summary = f"{c.sprites.name} · {c.companion.pomodoro_label()}"
         else:
-            mood = c.companion.mood(sleeping, stats.hungry, stats.tired, c.life.sick)
+            mood = c.companion.mood(sleeping, stats.hungry, stats.tired, c.life.sick, stats.bored)
             summary = (
                 f"{c.sprites.name} · {mood} · 饱食 {stats.satiety:.0f} · 舒适 {stats.comfort:.0f}"
-                f" · 健康 {stats.health:.0f} · 元宝 {model.coins}"
+                f" · 健康 {stats.health:.0f} · 心情 {stats.mood:.0f} · 元宝 {model.coins}"
             )
         self.status_action.setText(summary)
         self.stop_action.setVisible(c.life.busy)
         if c.life.busy:
-            self.stop_action.setText("结束打工" if model.activity.kind == "work" else "结束上课")
+            self.stop_action.setText({"work": "结束打工", "class": "结束上课", "play": "不玩了，回家"}[model.activity.kind])
         for key, act in self.food_actions.items():
             item, have = C.ITEMS[key], model.count(key)
             if key == "yogurt":
@@ -227,6 +241,8 @@ class Tray:
                 text = f"{item.name} ×{have}（+{item.satiety} 饱食）"
                 act.setEnabled(have > 0)
             act.setText(text)
+        for key, act in self.play_actions.items():
+            act.setEnabled(model.play_blocked(key) is None)
         self.toggle.setText("显示" if c.user_hidden else "隐藏")
         self.nap_action.setText("叫醒小猫" if sleeping else "哄睡 / 打个盹")
         self.yarn_action.setText("收起毛线球" if c.yarn.active else "玩毛线球")

@@ -1,8 +1,10 @@
-"""上课和打工时的桌面表现：画在小猫身前的道具，以及头顶的进度牌。"""
+"""上课、打工和游玩时的桌面表现：画在小猫身前的道具，以及头顶的进度牌。"""
 
 from PySide6.QtCore import QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
+
+from .icons import emoji_image
 
 # 道具画在边长为 1 的正方形里（小猫朝右），只占身前下半部分
 PROP_AREA = QRectF(0.40, 0.58, 0.60, 0.42)
@@ -107,8 +109,13 @@ def draw_prop(p: QPainter, kind: str, side: int, facing: int, dy: int = 0):
     if facing < 0:
         p.translate(1, 0)
         p.scale(-1, 1)
-    for paint in PAINTERS[kind]:
-        paint(p)
+    image = None if kind in PAINTERS else emoji_image(kind)
+    if image is not None:  # 游乐道具直接用图标
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.drawImage(QRectF(0.60, 0.61, 0.38, 0.38), image)
+    else:
+        for paint in PAINTERS.get(kind, (_flowers,)):
+            paint(p)
     p.restore()
 
 

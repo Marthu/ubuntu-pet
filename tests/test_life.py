@@ -136,6 +136,60 @@ class WorkTest(unittest.TestCase):
         self.assertGreater(life.coins, 0)
 
 
+class PlayTest(unittest.TestCase):
+    def test_play_costs_and_cheers_up(self):
+        life = fresh(mood=20)
+        self.assertIsNone(life.start_play("movie"))
+        self.assertEqual(life.coins, C.START_COINS - 15)
+        events = run(life, 30 * 60)
+        self.assertEqual([e.kind for e in events], ["played"])
+        self.assertAlmostEqual(life.stats.mood, 58)
+        self.assertEqual((life.activity, life.plays["movie"], life.diary[-1][1]), (None, 1, "第一次看电影"))
+
+    def test_early_return_keeps_part_of_the_fun(self):
+        life = fresh(mood=20)
+        life.start_play("movie")
+        run(life, 15 * 60)
+        life.stop()
+        self.assertAlmostEqual(life.stats.mood, 39)
+        self.assertEqual((life.coins, life.plays["movie"], life.drain()), (C.START_COINS - 15, 0, []))
+
+    def test_limits(self):
+        life = fresh()
+        life.coins = 0
+        self.assertIn("门票", life.start_play("beach"))
+        self.assertIsNone(life.start_play("park"))
+        life.stats.sick = 1
+        self.assertIn("生病", life.start_play("park"))
+        weak = fresh(satiety=0, comfort=0, energy=0)
+        self.assertIn("累", weak.start_play("park"))
+        self.assertIsNone(weak.start_play("sunbathe"))
+        self.assertEqual([e.kind for e in weak.tick(600, today=TODAY)], ["played"])
+
+    def test_fishing_brings_fish(self):
+        life = fresh()
+        for _ in range(10):
+            life.coins = 100
+            life.start_play("fishing")
+            run(life, 20 * 60)
+        self.assertGreater(life.count("fish"), C.START_ITEMS["fish"])
+
+    def test_good_mood_is_a_bonus_and_bad_mood_no_penalty(self):
+        life = fresh(mood=100)
+        self.assertAlmostEqual(life.stats.pace, 1.1)
+        life.stats.sick = 1
+        self.assertAlmostEqual(life.stats.pace, 0.7)
+        self.assertEqual(fresh(mood=0).stats.pace, 1.0)
+
+    def test_save_in_the_middle(self):
+        life = fresh()
+        life.start_play("beach")
+        run(life, 600)
+        again = Life.from_dict(json.loads(json.dumps(life.to_dict())), today=TODAY)
+        self.assertEqual(again.to_dict(), life.to_dict())
+        self.assertEqual(again.activity.done, 600)
+
+
 class HealthTest(unittest.TestCase):
     def test_neglect_makes_sick_never_dies(self):
         life = fresh(satiety=0, comfort=0)

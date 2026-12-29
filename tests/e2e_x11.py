@@ -437,7 +437,7 @@ def check_panel_and_shop():
     model.coins, model.stats.satiety, model.stats.comfort = 200, 40, 40
     model.inventory.update(fish=2, can=0, yogurt=1)
     panel = tray.panel
-    for i, tab in enumerate(("状态", "学校", "打工", "商店", "仓库")):
+    for i, tab in enumerate(("状态", "学校", "打工", "游乐", "商店", "仓库")):
         panel.open(tab)
         panel_shot(f"{i}")
     panel.open("仓库")
@@ -572,6 +572,44 @@ def check_study_and_work():
     ctrl._bg_poll()
     assert model.coins == coins + C.POMODORO_COINS and not ctrl.life.busy and "元宝" in ctrl.bubble.text
     ctrl.cancel_pomodoro()
+
+
+def check_play():
+    model = ctrl.life.model
+    stats = model.stats
+    for skin in ("cat", "golden_cat"):
+        ctrl.switch_skin(skin)
+        ctrl.recenter()
+        for key, play in C.PLAYS.items():
+            stats.satiety = stats.comfort = stats.energy = stats.health = 80
+            stats.mood, model.coins = 0, 100
+            affection, times = ctrl.companion.affection, model.plays[key]
+            tray.panel.open("游乐")
+            tray.panel.play_rows[key][1].click()
+            panel_shot("playing")
+            assert ctrl.life.prop() == key and model.coins == 100 - play.price, tray.panel.message.text()
+            tray.panel.hide()
+            ctrl.bubble.hide()
+            ctrl.effects.clear()
+            pump(1.2)
+            assert play.name in ctrl.life.tag.text and not ctrl.behavior.walking_enabled
+            shot(f"play_{key}_{skin}")
+            ctrl.life.tick(play.minutes * 60)
+            assert not ctrl.life.busy and "回来啦" in ctrl.bubble.text and model.plays[key] == times + 1
+            assert stats.mood >= play.mood - 0.1 and ctrl.companion.affection == affection + play.affection
+            pump(1.2)
+    tray._refresh_status()
+    tray.play_actions["park"].trigger()
+    assert model.activity.key == "park"
+    ctrl.save()
+    assert load_life(ctrl.settings).activity.key == "park"
+    tray._refresh_status()
+    assert "回家" in tray.stop_action.text()
+    tray.stop_action.trigger()
+    assert not ctrl.life.busy
+    model.coins = 0
+    tray._refresh_status()
+    assert not tray.play_actions["beach"].isEnabled() and tray.play_actions["sunbathe"].isEnabled()
 
 
 def check_sickness():

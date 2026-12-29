@@ -1,9 +1,14 @@
-"""饱食、舒适、健康、精力和生病。不会死亡：最坏是大病，效率降低。"""
+"""饱食、舒适、健康、精力、心情和生病。不会死亡：最坏是大病，效率降低。"""
 
 from dataclasses import dataclass
 
-# 每小时消耗：饱食、舒适、精力
-RATES = {"idle": (6.0, 4.0, 2.0), "class": (8.0, 5.0, 6.0), "work": (12.0, 8.0, 10.0)}
+# 每小时消耗：饱食、舒适、精力、心情
+RATES = {
+    "idle": (6.0, 4.0, 2.0, 1.0),
+    "class": (8.0, 5.0, 6.0, 5.0),
+    "work": (12.0, 8.0, 10.0, 7.0),
+    "play": (6.0, 4.0, 2.0, 0.0),
+}
 SLEEP_ENERGY = 30.0
 
 NEGLECT_LINE = 20.0  # 饱食或舒适低于它，健康下降
@@ -21,6 +26,9 @@ CURE_AT = 70.0
 SICK_NAMES = ("健康", "小病", "大病")
 SICK_EFFICIENCY = (1.0, 0.7, 0.5)
 
+HAPPY_LINE = 70.0  # 心情高于它，学习和挣钱更快；心情差没有惩罚
+HAPPY_BONUS = 1.1
+
 MIN_ENERGY = 10.0
 MIN_SATIETY = 15.0
 MIN_COMFORT = 15.0
@@ -36,11 +44,25 @@ class Stats:
     comfort: float = 85.0
     health: float = 100.0
     energy: float = 90.0
+    mood: float = 60.0
     sick: int = 0
 
     @property
     def efficiency(self) -> float:
         return SICK_EFFICIENCY[self.sick]
+
+    @property
+    def happy(self) -> bool:
+        return self.mood >= HAPPY_LINE
+
+    @property
+    def bored(self) -> bool:
+        return self.mood < 30.0
+
+    @property
+    def pace(self) -> float:
+        """上课和打工的速度：生病变慢，没病又心情好时更快。"""
+        return self.efficiency * (HAPPY_BONUS if self.happy and not self.sick else 1.0)
 
     @property
     def hungry(self) -> bool:
@@ -54,14 +76,15 @@ class Stats:
     def tired(self) -> bool:
         return self.energy < 40.0
 
-    def change(self, satiety=0.0, comfort=0.0, energy=0.0, health=0.0):
+    def change(self, satiety=0.0, comfort=0.0, energy=0.0, health=0.0, mood=0.0):
         self.satiety = _clamp(self.satiety + satiety)
         self.comfort = _clamp(self.comfort + comfort)
         self.energy = _clamp(self.energy + energy)
         self.health = _clamp(self.health + health)
+        self.mood = _clamp(self.mood + mood)
 
     def too_weak(self, kind: str, odd_job: bool = False) -> str | None:
-        """现在能不能上课或打工。零工不看饱食和舒适，保证饿着也能挣到饭钱。"""
+        """现在能不能上课、打工或出去玩。零工不看饱食和舒适，保证饿着也能挣到饭钱。"""
         if self.energy < MIN_ENERGY:
             return "太累了，先让它睡一会儿"
         if kind == "work" and odd_job:
@@ -75,8 +98,13 @@ class Stats:
     def tick(self, dt: float, doing: str, sleeping: bool, rng) -> str | None:
         """推进 dt 秒。病情变化时返回 "sick"、"worse"、"better" 或 "cured"。"""
         hours = dt / 3600.0
-        satiety, comfort, energy = RATES["idle" if sleeping else doing]
-        self.change(-satiety * hours, -comfort * hours, (SLEEP_ENERGY if sleeping else -energy) * hours)
+        satiety, comfort, energy, mood = RATES["idle" if sleeping else doing]
+        self.change(
+            -satiety * hours,
+            -comfort * hours,
+            (SLEEP_ENERGY if sleeping else -energy) * hours,
+            mood=0.0 if sleeping else -mood * hours,
+        )
 
         lows = (self.satiety < NEGLECT_LINE) + (self.comfort < NEGLECT_LINE)
         if lows:
