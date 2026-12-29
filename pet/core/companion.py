@@ -169,6 +169,7 @@ PET_LINES = ["咕噜咕噜～", "摸头最舒服啦～", "呼噜呼噜，别停�
 FEED_FISH_LINES = ["嗷呜～小鱼干真香！", "咔嚓咔嚓，酥脆小鱼干！", "谢谢投喂！再来一条～"]
 FEED_CAN_LINES = ["哇！是豪华猫罐头！", "太丰盛啦，幸福到转圈～", "吃得饱饱的，最喜欢你了！"]
 YOGURT_LINES = ["吧唧吧唧～", "酸酸甜甜！", "再来一勺～", "啊——", "好滑好香～"]
+YARN_LINES = ["抓到毛线球啦！", "再扔一次，再扔一次！", "嘿咻，扑住了～", "这个球归我啦！"]
 HUNGRY_LINES = ["肚子咕噜噜叫了，想吃小鱼干～", "有点饿啦，能喂点零食吗？"]
 CHASE_CAUGHT_LINES = ["抓到光标啦！", "喵！抓住你了～", "嘿嘿，追上啦！"]
 JUMP_LINES = ["起飞！", "跳过来啦～", "换个窗台晒太阳"]
@@ -362,6 +363,12 @@ class CompanionTracker:
         self.feeds += 1
         self.on_interact(3)
         return "一整碗都吃光啦，你喂的最好吃！"
+
+    def catch_yarn(self) -> str:
+        """扑到毛线球：更亲近，也消耗一点精力。"""
+        self.energy = max(20.0, self.energy - 1.0)
+        self.on_interact(2)
+        return self.lines.pick(YARN_LINES)
 
     def pet(self) -> str:
         self.on_interact(2)

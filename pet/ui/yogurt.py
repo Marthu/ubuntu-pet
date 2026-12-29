@@ -13,70 +13,11 @@ from PySide6.QtGui import (
     QRadialGradient,
     QRegion,
 )
-from PySide6.QtWidgets import QWidget
 
 from ..core.feeding import SpoonFeeding
+from .prop import IDLE_CLOSE_MS, Prop
 
-IDLE_CLOSE_MS = 120_000
-
-FLAGS = (
-    Qt.WindowType.Tool
-    | Qt.WindowType.FramelessWindowHint
-    | Qt.WindowType.WindowStaysOnTopHint
-    | Qt.WindowType.WindowDoesNotAcceptFocus
-    | Qt.WindowType.NoDropShadowWindowHint
-)
-
-
-class _Prop(QWidget):
-    """可以拖动的透明小道具。"""
-
-    grabbed = Signal()
-    moved = Signal()
-    released = Signal()
-    dismissed = Signal()
-
-    def __init__(self, title: str):
-        super().__init__(None, FLAGS)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setWindowTitle(title)
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
-        self._grip: QPoint | None = None
-        self.place = QPoint()  # 期望位置；窗口管理器可能延迟或限制实际移动
-
-    @property
-    def held(self) -> bool:
-        return self._grip is not None
-
-    def put(self, pos: QPoint):
-        self.place = pos
-        self.move(pos)
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.RightButton:
-            self.dismissed.emit()
-        elif event.button() == Qt.MouseButton.LeftButton:
-            self._grip = event.globalPosition().toPoint() - self.place
-            self.setCursor(Qt.CursorShape.ClosedHandCursor)
-            self.grabbed.emit()
-
-    def mouseMoveEvent(self, event):
-        if self._grip is not None:
-            self.put(event.globalPosition().toPoint() - self._grip)
-            self.moved.emit()
-
-    def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton and self._grip is not None:
-            self.let_go()
-            self.released.emit()
-
-    def let_go(self):
-        self._grip = None
-        self.setCursor(Qt.CursorShape.OpenHandCursor)
-
-
-class BowlWindow(_Prop):
+class BowlWindow(Prop):
     def __init__(self):
         super().__init__("酸奶碗")
         self.level = 1.0
@@ -134,7 +75,7 @@ class BowlWindow(_Prop):
         p.drawArc(swirl, 30 * 16, 250 * 16)
 
 
-class SpoonWindow(_Prop):
+class SpoonWindow(Prop):
     def __init__(self):
         super().__init__("酸奶勺")
         self.loaded = False
@@ -274,6 +215,7 @@ class YogurtTable(QObject):
         if not self._screen.left() <= spot.x() <= self._screen.right() + 1 - size:
             spot = QPointF(bowl.center().x(), bowl.top() - size * 0.16) - self.spoon.tip()
             spot.setX(max(self._screen.left(), min(spot.x(), self._screen.right() + 1 - size)))
+        spot.setY(max(self._screen.top(), min(spot.y(), self._screen.bottom() + 1 - size)))
         self.spoon.put(spot.toPoint())
 
     def _refresh(self):

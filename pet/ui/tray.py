@@ -34,6 +34,8 @@ class Tray:
 
         action_menu = self.menu.addMenu("快捷动作")
         action_menu.addAction("跳到隔壁窗口").triggered.connect(lambda: controller.try_window_jump(force_announce=True))
+        self.yarn_action = action_menu.addAction("玩毛线球")
+        self.yarn_action.triggered.connect(controller.toggle_yarn)
         self.nap_action = action_menu.addAction("哄睡 / 打个盹")
         self.nap_action.triggered.connect(controller.toggle_nap)
         action_menu.addAction("召回到屏幕中央").triggered.connect(controller.recenter)
@@ -195,6 +197,7 @@ class Tray:
         self.toggle.setText("显示" if c.user_hidden else "隐藏")
         self.nap_action.setText("叫醒小猫" if sleeping else "哄睡 / 打个盹")
         self.yogurt_action.setText("收起酸奶碗" if c.yogurt.active else "酸奶（自己动手喂）")
+        self.yarn_action.setText("收起毛线球" if c.yarn.active else "玩毛线球")
         running = c.companion.pomodoro_phase != "off"
         for act in self.pomo_starts:
             act.setVisible(not running)

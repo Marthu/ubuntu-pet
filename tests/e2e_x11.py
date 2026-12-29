@@ -102,7 +102,7 @@ def shot(name):
     folder = os.environ.get("E2E_SHOTS")
     if not folder:
         return
-    layers = (ctrl.window, ctrl.yogurt.bowl, ctrl.yogurt.spoon, ctrl.effects, ctrl.bubble)
+    layers = (ctrl.window, ctrl.yogurt.bowl, ctrl.yogurt.spoon, ctrl.yarn.window, ctrl.effects, ctrl.bubble)
     layers = [w for w in layers if w.isVisible()]
     area = layers[0].geometry()
     for w in layers:
@@ -274,7 +274,8 @@ def check_reminders():
 
 
 def check_yogurt():
-    for facing in (1, -1):
+    for skin, facing in (("golden_cat", 1), ("golden_cat", -1), ("cat", 1), ("cat", -1)):
+        ctrl.switch_skin(skin)
         ctrl.recenter()
         ctrl.behavior.facing = facing
         feeds, love = ctrl.companion.feeds, ctrl.companion.affection
@@ -295,7 +296,7 @@ def check_yogurt():
         grip = (table.spoon.tip() + QPointF(20 * table.spoon.direction, -20)).toPoint()
         mouse(QEvent.Type.MouseButtonPress, table.spoon.place + grip, w=table.spoon)
         mouth = ctrl._mouth_pos()
-        shot(f"yogurt_open_{facing}")
+        shot(f"yogurt_open_{skin}_{facing}")
         spoon_to(table.tip().x(), mouth[1] - 40)  # 从碗上方绕过去
         spoon_to(*mouth)
         assert table.rules.servings == 6, "空勺子不能喂"
@@ -305,16 +306,35 @@ def check_yogurt():
             spoon_to(rim.right() - 12, rim.center().y())
             assert table.rules.loaded and table.spoon.loaded
             if left == 3:
-                shot(f"yogurt_scoop_{facing}")
+                shot(f"yogurt_scoop_{skin}_{facing}")
             assert ctrl.behavior.facing == facing
             spoon_to(*mouth)
             assert table.rules.servings == left, (left, table.rules.servings, ctrl.behavior.state)
             if left == 3:
                 pump(0.1)
-                shot(f"yogurt_eat_{facing}")
+                shot(f"yogurt_eat_{skin}_{facing}")
         assert not table.active and not table.bowl.isVisible() and ctrl.behavior.state is State.REACT
         assert ctrl.companion.feeds == feeds + 1 and ctrl.companion.affection >= love + 9
         pump(2)
+
+    ctrl.switch_skin("golden_cat")
+    ctrl.recenter()
+    ctrl.toggle_yogurt()
+    bowl, spoon = ctrl.yogurt.bowl, ctrl.yogurt.spoon
+    screen = ctrl._screen.availableGeometry()
+    assert not {int(bowl.winId()), int(spoon.winId())} & {w.wid for w in ctrl.tracker.list_windows()}, "道具不能当成窗口来吸附"
+    # 把碗推到屏幕两侧，勺子仍要留在屏幕里，而且不能泡在碗里
+    for x in (screen.left(), screen.right() + 1 - bowl.width()):
+        start = bowl.place + QPoint(20, 40)
+        mouse(QEvent.Type.MouseButtonPress, start, w=bowl)
+        mouse(QEvent.Type.MouseMove, QPoint(x, bowl.place.y()) + QPoint(20, 40), NONE, w=bowl)
+        mouse(QEvent.Type.MouseButtonRelease, QPoint(x, bowl.place.y()) + QPoint(20, 40), L, NONE, w=bowl)
+        assert screen.contains(spoon.place) and screen.contains(spoon.place + QPoint(spoon.width() - 1, spoon.height() - 1))
+        assert not bowl.opening().translated(QPointF(bowl.place)).contains(ctrl.yogurt.tip())
+    ctrl.yogurt._idle.start(100)
+    pump(0.3)
+    assert not ctrl.yogurt.active, "放着不动应自动收起"
+    ctrl.yogurt._idle.setInterval(120_000)
 
     ctrl.toggle_yogurt()
     w = ctrl.yogurt.bowl
@@ -323,6 +343,80 @@ def check_yogurt():
     ctrl.toggle_yogurt()
     ctrl.window.hide()
     assert not ctrl.yogurt.bowl.isVisible() and not ctrl.yogurt.spoon.isVisible()
+    ctrl.window.show()
+
+
+def throw_ball(dx, dy=-8):
+    ball = ctrl.yarn.window
+    start = ball.place + QPoint(ball.width() // 2, ball.height() // 2)
+    mouse(QEvent.Type.MouseButtonPress, start, w=ball)
+    for i in range(1, 9):
+        mouse(QEvent.Type.MouseMove, start + QPoint(dx * i, dy * i), NONE, w=ball)
+        time.sleep(0.012)
+    mouse(QEvent.Type.MouseButtonRelease, start + QPoint(dx * 8, dy * 8), L, NONE, w=ball)
+
+
+def wait_catch(limit=15):
+    grabs = []
+    ctrl.yarn.window.grabbed.connect(lambda: grabs.append(QApplication.mouseButtons()))
+    end = time.monotonic() + limit
+    while ctrl.yarn.chase.chasing and time.monotonic() < end:
+        pump(0.05)
+    assert not grabs, "测试期间真实鼠标点到了毛线球，请重跑"
+    assert not ctrl.yarn.chase.chasing and ctrl.behavior.state is State.REACT, (ctrl.behavior.state, ctrl.behavior.x, ctrl.yarn.ball.x)
+
+
+def check_yarn():
+    for skin in ("golden_cat", "cat"):
+        ctrl.switch_skin(skin)
+        ctrl.recenter()
+        ctrl.behavior.facing = 1
+        ctrl.toggle_yogurt()
+        ctrl.toggle_yarn()
+        assert ctrl.yarn.active and not ctrl.yogurt.active, "一次只拿出一样道具"
+        pump(1.5)
+        assert not ctrl.yarn._timer.isActive(), "球停下后不应继续刷新"
+        shot(f"yarn_open_{skin}")
+        for dx in (5, -5, 16):  # 前两次轻甩；最后一次猛甩，会撞墙弹回来
+            love, x = ctrl.companion.affection, ctrl.behavior.x
+            throw_ball(dx)
+            pump(0.4)
+            shot(f"yarn_run_{skin}_{dx}")
+            wait_catch()
+            shot(f"yarn_catch_{skin}_{dx}")
+            assert ctrl.companion.affection == love + 2
+            assert abs(ctrl.yarn.ball.x - ctrl.behavior.x - ctrl.side / 2) <= ctrl.side / 2
+            assert abs(dx) > 5 or (ctrl.behavior.x - x) * dx > 0, (skin, dx, x, ctrl.behavior.x)
+            pump(1.5)
+
+    ctrl.switch_skin("golden_cat")
+    assert not ctrl.yarn.active, "换外观时应收起道具"
+    w1 = make_window(500, 420)
+    w1.resize(700, 260)
+    pump(0.5)
+    ctrl.link._list_windows = lambda: [w for w in ctrl._list_windows() if w.wid == int(w1.winId())]
+    r = info(w1).rect
+    drag_pet_to(r.left + 100, r.top - ctrl.side + 6)
+    assert ctrl.link.anchor
+    ctrl.toggle_yarn()
+    throw_ball(16)
+    wait_catch()
+    ball = ctrl.yarn.ball
+    assert ctrl.link.anchor and r.left <= ball.x <= r.right
+    pump(1.5)
+    w1.move(w1.x() - 60, w1.y() + 50)
+    pump(1.5)
+    r = info(w1).rect
+    assert abs(ball.y + ball.radius - ctrl.behavior.y - ctrl.side) < 2 and r.left <= ball.x <= r.right, "球应跟着窗口落到新的高度"
+    w1.close()
+    pump(0.5)
+    ball_window = ctrl.yarn.window
+    assert int(ball_window.winId()) not in {w.wid for w in ctrl.tracker.list_windows()}
+    mouse(QEvent.Type.MouseButtonPress, ball_window.place + QPoint(20, 20), Qt.MouseButton.RightButton, w=ball_window)
+    assert not ctrl.yarn.active and not ball_window.isVisible()
+    ctrl.toggle_yarn()
+    ctrl.window.hide()
+    assert not ctrl.yarn.active
     ctrl.window.show()
 
 
