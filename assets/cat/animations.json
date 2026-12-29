@@ -1,0 +1,39 @@
+{
+  "name": "\u50cf\u7d20\u6a58\u732b",
+  "frame_size": 32,
+  "cling_seam_x": 0.125,
+  "animations": {
+    "idle": {
+      "file": "idle.png",
+      "fps": 3
+    },
+    "walk": {
+      "file": "walk.png",
+      "fps": 8
+    },
+    "sleep": {
+      "file": "sleep.png",
+      "fps": 1
+    },
+    "drag": {
+      "file": "drag.png",
+      "fps": 4
+    },
+    "fall": {
+      "file": "fall.png",
+      "fps": 8
+    },
+    "react": {
+      "file": "react.png",
+      "fps": 6
+    },
+    "cling": {
+      "file": "cling.png",
+      "fps": 3
+    },
+    "jump": {
+      "file": "jump.png",
+      "fps": 8
+    }
+  }
+}
