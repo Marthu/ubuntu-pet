@@ -1,4 +1,4 @@
-"""陪伴与轻养成系统：抚摸识别、情境台词、拖拽文件反馈、番茄钟、提醒、饱食/精力与系统负载。
+"""陪伴系统：抚摸识别、情境台词、拖拽文件反馈、亲密度、番茄钟、提醒与系统负载。
 
 全部纯 Python 实现，不依赖 Qt，方便单元测试。
 """
@@ -167,9 +167,14 @@ WAKE_LINES = ["唔…醒了", "哈欠～"]
 CLING_LINES = ["偷偷看你～", "抓紧啦！", "在忙什么呢？", "这里视野真好", "陪你一起看"]
 PET_LINES = ["咕噜咕噜～", "摸头最舒服啦～", "呼噜呼噜，别停～", "最喜欢你摸我啦！"]
 FEED_FISH_LINES = ["嗷呜～小鱼干真香！", "咔嚓咔嚓，酥脆小鱼干！", "谢谢投喂！再来一条～"]
+FEED_MILK_LINES = ["热乎乎的，舒服～", "咕嘟咕嘟，喝光啦", "牛奶胡子！"]
 FEED_CAN_LINES = ["哇！是豪华猫罐头！", "太丰盛啦，幸福到转圈～", "吃得饱饱的，最喜欢你了！"]
 YOGURT_LINES = ["吧唧吧唧～", "酸酸甜甜！", "再来一勺～", "啊——", "好滑好香～"]
 YARN_LINES = ["抓到毛线球啦！", "再扔一次，再扔一次！", "嘿咻，扑住了～", "这个球归我啦！"]
+DIRTY_LINES = ["浑身痒痒的…帮我梳梳毛嘛", "想洗个澡了～"]
+SICK_LINES = ["阿嚏！…好难受", "头晕晕的，想吃药…", "没力气了…让我睡会儿"]
+STUDY_LINES = ["这道题有点难…", "我在认真听讲哦", "偷偷打个哈欠～"]
+WORK_LINES = ["加油挣罐头钱！", "再干一会儿就下班啦", "打工猫，打工魂～"]
 HUNGRY_LINES = ["肚子咕噜噜叫了，想吃小鱼干～", "有点饿啦，能喂点零食吗？"]
 CHASE_CAUGHT_LINES = ["抓到光标啦！", "喵！抓住你了～", "嘿嘿，追上啦！"]
 JUMP_LINES = ["起飞！", "跳过来啦～", "换个窗台晒太阳"]
@@ -239,7 +244,18 @@ class ContextLines:
             self._recent.pop(0)
         return choice
 
-    def random_chat(self, wm_class: str = "", now: datetime.datetime | None = None, hungry: bool = False) -> str:
+    def random_chat(
+        self,
+        wm_class: str = "",
+        now: datetime.datetime | None = None,
+        hungry: bool = False,
+        sick: bool = False,
+        uncomfortable: bool = False,
+    ) -> str:
+        if sick and self.rng.random() < 0.6:
+            return self.pick(SICK_LINES)
+        if uncomfortable and self.rng.random() < 0.45:
+            return self.pick(DIRTY_LINES)
         if hungry and self.rng.random() < 0.45:
             return self.pick(HUNGRY_LINES)
         now = now or datetime.datetime.now()
@@ -253,7 +269,7 @@ class ContextLines:
         return self.pick(self.rng.choice(pools))
 
 
-# ---- 番茄钟 + 健康提醒 + 轻养成（饱食/精力/亲密度）----
+# ---- 番茄钟 + 健康提醒 + 亲密度 ----
 
 
 @dataclass
@@ -263,14 +279,12 @@ class CompanionEvent:
 
 
 class CompanionTracker:
-    """管理番茄钟、定时休息提醒与轻度养成状态（绝不惩罚或饿死）。"""
+    """管理番茄钟、定时休息提醒与亲密度。"""
 
     def __init__(
         self,
         affection: int = 0,
         feeds: int = 0,
-        hunger: int = 85,
-        energy: int = 90,
         first_seen: str = "",
         reminder_minutes: int = 0,
         today: datetime.date | None = None,
@@ -278,8 +292,6 @@ class CompanionTracker:
     ):
         self.affection = max(0, affection)
         self.feeds = max(0, feeds)
-        self.hunger = float(max(0, min(100, hunger)))
-        self.energy = float(max(0, min(100, energy)))
         now_day = today or datetime.date.today()
         self.first_seen = first_seen or now_day.isoformat()
         self.reminder_minutes = reminder_minutes
@@ -291,22 +303,6 @@ class CompanionTracker:
         self.pomodoro_phase = "off"
         self.pomodoro_remaining = 0.0
         self._break_seconds = 300.0
-
-    @property
-    def hunger_int(self) -> int:
-        return int(round(self.hunger))
-
-    @property
-    def energy_int(self) -> int:
-        return int(round(self.energy))
-
-    @property
-    def is_hungry(self) -> bool:
-        return self.hunger < 30.0
-
-    @property
-    def is_tired(self) -> bool:
-        return self.energy < 40.0
 
     @property
     def days_together(self) -> int:
@@ -341,22 +337,14 @@ class CompanionTracker:
         self.affection += points
         self._mood_boost_until = self._clock + 300.0
 
-    def feed(self, kind: str = "fish") -> str:
+    def feed(self, kind: str, affection: int) -> str:
         self.feeds += 1
-        if kind == "can":
-            self.hunger = min(100.0, self.hunger + 45.0)
-            self.energy = min(100.0, self.energy + 15.0)
-            self.on_interact(6)
-            return self.lines.pick(FEED_CAN_LINES)
-        self.hunger = min(100.0, self.hunger + 22.0)
-        self.energy = min(100.0, self.energy + 6.0)
-        self.on_interact(3)
-        return self.lines.pick(FEED_FISH_LINES)
+        self.on_interact(affection)
+        pool = {"can": FEED_CAN_LINES, "milk": FEED_MILK_LINES}.get(kind, FEED_FISH_LINES)
+        return self.lines.pick(pool)
 
     def eat_yogurt(self, finished: bool) -> str:
         """吃到一勺酸奶。整碗吃完才算一次投喂。"""
-        self.hunger = min(100.0, self.hunger + 5.0)
-        self.energy = min(100.0, self.energy + 1.0)
         self.on_interact(1)
         if not finished:
             return self.lines.pick(YOGURT_LINES)
@@ -365,8 +353,7 @@ class CompanionTracker:
         return "一整碗都吃光啦，你喂的最好吃！"
 
     def catch_yarn(self) -> str:
-        """扑到毛线球：更亲近，也消耗一点精力。"""
-        self.energy = max(20.0, self.energy - 1.0)
+        """扑到毛线球：更亲近。"""
         self.on_interact(2)
         return self.lines.pick(YARN_LINES)
 
@@ -387,14 +374,16 @@ class CompanionTracker:
             return f"哇，一次给我看 {len(paths)} 个文件！先看看「{name}」～"
         return FILE_REACTIONS[cat].format(name=name)
 
-    def mood(self, sleeping: bool = False) -> str:
+    def mood(self, sleeping: bool = False, hungry: bool = False, tired: bool = False, sick: bool = False) -> str:
+        if sick:
+            return "不舒服"
         if self.pomodoro_phase == "focus":
             return "专心陪你"
         if sleeping:
             return "打盹中"
-        if self.is_hungry:
+        if hungry:
             return "有点饿"
-        if self.is_tired:
+        if tired:
             return "有点困"
         if self._clock < self._mood_boost_until:
             return "超开心"
@@ -402,23 +391,8 @@ class CompanionTracker:
             return "很粘你"
         return "放松"
 
-    def status_summary(self, skin_name: str, sleeping: bool = False) -> str:
-        pomo = self.pomodoro_label()
-        if pomo:
-            return f"{skin_name} · {pomo}"
-        return f"{skin_name} · {self.mood(sleeping)} · 饱食 {self.hunger_int}% · 精力 {self.energy_int}% · 亲密度 {self.affection}"
-
-    def tick(self, dt: float, sleeping: bool = False, active: bool = False) -> list[CompanionEvent]:
+    def tick(self, dt: float) -> list[CompanionEvent]:
         self._clock += dt
-        # 温和的饱食与精力变化：约 2 小时从 100 降到 30，睡觉快速恢复精力。
-        self.hunger = max(10.0, self.hunger - dt * (0.6 / 60.0))
-        if sleeping:
-            self.energy = min(100.0, self.energy + dt * (4.0 / 60.0))
-        elif active:
-            self.energy = max(20.0, self.energy - dt * (1.2 / 60.0))
-        else:
-            self.energy = max(20.0, self.energy - dt * (0.3 / 60.0))
-
         events: list[CompanionEvent] = []
         if self.pomodoro_phase != "off":
             self.pomodoro_remaining -= dt

@@ -129,15 +129,6 @@ class LifeTest(unittest.TestCase):
                     break
             self.assertIs(b.state, expected)
 
-    def test_energy_makes_pet_tired(self):
-        ct = CompanionTracker(energy=60)
-        self.assertFalse(ct.is_tired)
-        ct.tick(3600, active=True)
-        self.assertTrue(ct.is_tired)
-        ct.feed("can")
-        ct.tick(1200, sleeping=True)
-        self.assertFalse(ct.is_tired)
-
     def test_break_message_uses_real_length(self):
         ct = CompanionTracker()
         ct.start_pomodoro(50, 10)

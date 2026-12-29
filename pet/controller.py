@@ -7,10 +7,10 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QCursor, QGuiApplication
+from PySide6.QtGui import QCursor, QGuiApplication, QRegion
 from PySide6.QtWidgets import QApplication
 
-from .config import Settings
+from .config import Settings, load_life, save_life
 from .core.behavior import Behavior, Bounds, State
 from .core.companion import (
     CHASE_CAUGHT_LINES,
@@ -24,12 +24,14 @@ from .core.companion import (
 from .core.cursor import CursorController
 from .core.motion import DragTrail, PlayArea
 from .core.reminders import ReminderBook
+from .life_controller import LifeController
 from .platform.geometry import Rect, active_window_class, has_fullscreen_window
 from .platform.link import PetGeometry, WindowLink
 from .platform.sound import SoundPlayer
 from .platform.x11 import X11WindowTracker
 from .ui.animation import SKIN_ERRORS, SpriteSet
 from .ui.bubble import Bubble
+from .ui.desk import prop_rect
 from .ui.effects import ParticleOverlay
 from .ui.window import PetWindow
 from .ui.yarn import YarnToy
@@ -78,15 +80,13 @@ class PetController(QObject):
         self.tracker = X11WindowTracker()
         self.cursor = CursorController()
         self.sysmon = SystemMonitor()
+        self.life = LifeController(self, load_life(settings))
         self.companion = CompanionTracker(
-            affection=settings.affection,
-            feeds=settings.feeds,
-            hunger=settings.hunger,
-            energy=settings.energy,
-            first_seen=settings.first_seen,
+            affection=self.life.model.affection,
+            feeds=self.life.model.feeds,
+            first_seen=self.life.model.first_seen,
             reminder_minutes=settings.reminder_minutes,
         )
-        self.settings.first_seen = self.companion.first_seen
 
         self.reminders = ReminderBook.load(settings.reminders)
         self._missed: list[str] = []
@@ -116,6 +116,7 @@ class PetController(QObject):
         )
         self.link = WindowLink(self.behavior, self._list_windows, self._geometry)
         self._apply_mode()
+        self.life.apply_condition()
         self.window.setWindowOpacity(settings.opacity / 100)
         self.window.set_click_through(settings.click_through)
 
@@ -213,7 +214,7 @@ class PetController(QObject):
         if not self.tracker.available:
             return []
         ignore = {int(self.window.winId())}
-        for aux in (self.bubble, self.effects, self.yogurt.bowl, self.yogurt.spoon, self.yarn.window):
+        for aux in (self.bubble, self.effects, self.yogurt.bowl, self.yogurt.spoon, self.yarn.window, self.life.tag):
             if aux.internalWinId():
                 ignore.add(int(aux.winId()))
         return self.tracker.list_windows(ignore, self._screen.devicePixelRatio())
@@ -239,13 +240,17 @@ class PetController(QObject):
     def try_window_jump(self, force_announce: bool = False) -> bool:
         """跳到附近窗口的顶边。force_announce 表示用户主动点的，跳不了要说明原因。"""
         focus = self.companion.pomodoro_phase == "focus"
-        if not force_announce and (not self.settings.window_jump or focus):
+        if not force_announce and (not self.settings.window_jump or focus or self.life.busy or self.life.sick):
             return False
         reason = ""
         if not (self.settings.window_snap and self.tracker.available):
             reason = "先在“窗口互动”里打开吸附，我才能跳哦"
         elif self.behavior.state in (State.DRAG, State.FALL, State.JUMP):
             reason = "等我站稳再跳～"
+        elif self.life.busy:
+            reason = "正忙着呢，忙完再跳～"
+        elif self.life.sick:
+            reason = "身体不舒服，跳不动…"
         elif not self.link.jump():
             reason = "附近没有可跳上去的悬浮窗口哦～"
         if reason:
@@ -277,15 +282,16 @@ class PetController(QObject):
         st = self.behavior.state
         prev_pomo = self.companion.pomodoro_phase
         elapsed, self._last_bg = now - self._last_bg, now
-        events = self.companion.tick(
-            elapsed,
-            sleeping=(st is State.SLEEP),
-            active=(st in (State.WALK, State.JUMP, State.REACT)),
-        )
-        self.behavior.sleep_after = Behavior.SLEEP_AFTER / (3 if self.companion.is_tired else 1)
-        if any(ev.kind == "pomodoro_focus_done" for ev in events) and self.window.isVisible():
-            self.behavior.celebrate()
-            self.emit_particles("star", 6)
+        events = self.companion.tick(elapsed)
+        self.life.tick(min(elapsed, 5.0))  # 休眠或卡住的时间不算
+        for ev in events:
+            if ev.kind == "pomodoro_focus_done":
+                coins = self.life.on_focus_end(completed=True)
+                if coins:
+                    ev.message += f"\n元宝 +{coins}"
+                if self.window.isVisible():
+                    self.behavior.celebrate()
+                    self.emit_particles("star", 6)
         due = self.reminders.pop_due(datetime.datetime.now())
         self.notify([ev.message for ev in events] + due)
         if prev_pomo != "off" or events:
@@ -309,12 +315,16 @@ class PetController(QObject):
 
         self.link.after_update(prev_y)
 
+        working = self.life.busy and not self.playing
         if self.yogurt.active:
             self._wait_for_spoon()
         elif self.yarn.active:
             self._chase_yarn()
+        elif working:
+            self.behavior.since_interaction = 0.0  # 上课打工时不自己睡着
+            self._update_cursor_play(now, "still")  # 能摸，但不追鼠标也不避让
         else:
-            self._update_cursor_play(now)
+            self._update_cursor_play(now, self.settings.mode)
 
         # 睡觉时定时飘出柔和的 Zzz 粒子
         if self.behavior.state is State.SLEEP:
@@ -327,8 +337,11 @@ class PetController(QObject):
         if idle and self.companion.pomodoro_phase != "focus":
             self._chat_in -= dt
             if self._chat_in <= 0:
-                self.say(self.companion.lines.random_chat(self._active_app, hungry=self.companion.is_hungry))
-            if self.settings.mode == "free" and self.settings.window_jump:
+                stats = self.life.model.stats
+                self.say(self.life.chatter() if working else self.companion.lines.random_chat(
+                    self._active_app, hungry=stats.hungry, sick=self.life.sick, uncomfortable=stats.uncomfortable
+                ))
+            if self.settings.mode == "free" and self.settings.window_jump and not working:
                 self._jump_in -= dt
                 if self._jump_in <= 0:
                     self._jump_in = random.uniform(*JUMP_INTERVAL)
@@ -336,13 +349,13 @@ class PetController(QObject):
 
         self._sync()
 
-    def _update_cursor_play(self, now: float):
+    def _update_cursor_play(self, now: float, mode: str):
         """光标互动：抚摸、追鼠标、靠近避让。"""
         cur = QCursor.pos()
         vis = self.pet_visual_rect()
         act = self.cursor.update(
             self.behavior,
-            self.settings.mode,
+            mode,
             cur.x(),
             cur.y(),
             (vis.left(), vis.top(), vis.right(), vis.bottom()),
@@ -369,22 +382,28 @@ class PetController(QObject):
         pos, draw_dy = self._window_pos_and_dy()
         if pos != self.window.pos():
             self.window.move(pos)
+            if self.life.tag.isVisible():
+                self.life.follow_tag()
             if self.bubble.isVisible():
-                self.bubble.follow(self.pet_visual_rect(), self._screen.availableGeometry())
+                self.bubble.follow(self._bubble_anchor(), self._screen.availableGeometry())
 
-        mask_key = (name, b.facing, self.side, draw_dy)
+        prop = self.life.prop()
+        mask_key = (name, b.facing, self.side, draw_dy, prop)
         if mask_key != self._shown_mask:
             self._shown_mask = mask_key
             mask = self.sprites.mask(name, b.facing, self.side)
+            if prop:
+                mask = mask.united(QRegion(prop_rect(self.side, b.facing)))
             self.window.apply_mask(mask.translated(0, draw_dy) if draw_dy else mask)
+        self.window.set_prop((prop, b.facing) if prop else None)
 
         licking = b.state is State.IDLE and time.monotonic() < self._lick_until
         self.window.set_licking(QPointF(*self._mouth_ratio()) if licking else None)
 
         clip = self.sprites.clip_for(name)
-        waiting = self.yogurt.active and b.state is State.IDLE
+        waiting = (self.yogurt.active or prop is not None) and b.state is State.IDLE  # 脸别转开
         index = self.sprites.waiting_index(b.elapsed) if waiting else clip.index_at(b.elapsed)
-        frame = (*mask_key, index)
+        frame = (name, b.facing, self.side, draw_dy, index)
         if frame != self._shown_frame:
             self._shown_frame = frame
             self.window.render_frame(clip.frames(b.facing)[frame[-1]], self.sprites.smooth, draw_dy)
@@ -402,7 +421,14 @@ class PetController(QObject):
     def say(self, text: str, ms: int = 2600):
         self._chat_in = random.uniform(*CHAT_INTERVAL)
         if self.window.isVisible():
-            self.bubble.say(text, self.pet_visual_rect(), self._screen.availableGeometry(), ms=ms)
+            self.bubble.say(text, self._bubble_anchor(), self._screen.availableGeometry(), ms=ms)
+
+    def _bubble_anchor(self) -> QRect:
+        """气泡摆在进度牌上面，不互相挡住。"""
+        rect = self.pet_visual_rect()
+        if self.life.tag.isVisible():
+            rect.setTop(rect.top() - self.life.tag.height() - 2)
+        return rect
 
     def notify(self, messages: list[str]):
         """重要提醒：宠物可见时用气泡，隐藏时发系统通知，并在重新出现时补说一遍。"""
@@ -427,6 +453,7 @@ class PetController(QObject):
             self._timer.start()
             if self.link.anchor is not None:
                 self._poll_window()  # 隐藏期间窗口可能已移动或关闭
+            self.life.refresh_tag()
             missed, self._missed = self._missed, []
             self.notify(missed)
         else:
@@ -434,6 +461,7 @@ class PetController(QObject):
             self._win_timer.stop()
             self.bubble.hide()
             self.effects.clear()
+            self.life.tag.hide()
             self._put_away_toys()
             self.link.cancel_jump()
             self.behavior.release()
@@ -520,15 +548,13 @@ class PetController(QObject):
             self.window.show()
         self.status_changed.emit()
 
-    def feed_pet(self, kind: str = "fish"):
+    def use_item(self, item: str):
+        """从菜单里投喂或使用仓库里的东西。"""
         if self._user_hidden:
             self.set_user_hidden(False)
-        self.behavior.celebrate()
-        self.sound.play("feed")
-        self.emit_particles("star" if kind == "can" else "heart", 6 if kind == "can" else 4)
-        self.say(self.companion.feed(kind), ms=3000)
-        self.status_changed.emit()
-        self.save()
+        error = self.life.use(item)
+        if error:
+            self.say(error, ms=2600)
 
     # ---- 道具：同一时间只拿出一样 ----
 
@@ -542,6 +568,7 @@ class PetController(QObject):
 
     def _on_toy_closed(self):
         self._apply_mode()
+        self.life.refresh_tag()
         self.status_changed.emit()
         self.save()
 
@@ -565,19 +592,28 @@ class PetController(QObject):
 
     # ---- 喂酸奶 ----
 
-    def toggle_yogurt(self):
-        """端出酸奶碗和勺子，再点一次收起。"""
+    def toggle_yogurt(self) -> str | None:
+        """端出酸奶碗和勺子，再点一次收起。端不出来时返回原因。"""
         if self.yogurt.active:
             self.yogurt.close()
-            return
+            return None
+        servings = self.life.model.yogurt_servings()
+        error = self.life.model.use_blocked("yogurt") if servings else "仓库里没有酸奶了，去商店买一碗吧"
+        if error:
+            self.say(error, ms=2600)
+            return error
         pet = self._prepare_toy("等我站稳再吃～")
         if pet is None:
-            return
-        self.behavior.facing = self.yogurt.open(pet, self.behavior.facing, self._screen.availableGeometry())
+            return "现在不方便端出来"
+        self.behavior.facing = self.yogurt.open(
+            pet, self.behavior.facing, self._screen.availableGeometry(), servings
+        )
         self._apply_mode()
         self.say("按住勺子㧟一勺，喂到我嘴边～", ms=5000)
         self.status_changed.emit()
+        self.life.refresh_tag()
         self._sync()
+        return None
 
     def _mouth_ratio(self) -> tuple[float, float]:
         x, y = self.sprites.mouth
@@ -600,6 +636,7 @@ class PetController(QObject):
                 b.facing = 1 if dx > 0 else -1
 
     def _on_yogurt_eaten(self, finished: bool):
+        self.life.model.eat_spoon()
         self.sound.play("feed")
         self.say(self.companion.eat_yogurt(finished), ms=3000 if finished else 1500)
         self.emit_particles("heart", 6 if finished else 2)
@@ -625,6 +662,7 @@ class PetController(QObject):
         self._apply_mode()
         self.say("把毛线球甩出去，我去追～", ms=5000)
         self.status_changed.emit()
+        self.life.refresh_tag()
         self._sync()
 
     def _yarn_area(self) -> PlayArea:
@@ -643,6 +681,9 @@ class PetController(QObject):
             b.set_walking_enabled(False)  # 追到一半球被拿起来了，停下来看着
         center = b.x + self.side / 2
         dx = self.yarn.ball.x - center
+        if self.life.sick and self.yarn.chase.chasing:
+            self.yarn.chase.chasing = False
+            self.say("头晕晕的，追不动了…", ms=2200)
         event = self.yarn.pet_step(center, self.side)
         if event == "run":
             b.walk_to(self.yarn.ball.x - self.side / 2, speed_mult=YARN_RUN_SPEED)
@@ -651,6 +692,7 @@ class PetController(QObject):
             b.celebrate()
             self.emit_particles("star", 4)
             self.say(self.companion.catch_yarn(), ms=1800)
+            self.life.model.stats.change(energy=-1)
             self.status_changed.emit()
         elif b.state is State.IDLE and abs(dx) > self.side * 0.25:
             b.facing = 1 if dx > 0 else -1
@@ -687,11 +729,13 @@ class PetController(QObject):
     def start_pomodoro(self, focus: int, rest: int):
         self.companion.start_pomodoro(focus, rest)
         self.sound.play("chime")
+        self.life.on_focus_start()
         self.say(f"{focus} 分钟番茄钟开始！我安静陪你专注～", ms=3200)
         self.status_changed.emit()
 
     def cancel_pomodoro(self):
         self.companion.cancel_pomodoro()
+        self.life.on_focus_end(completed=False)
         self.say("番茄钟已取消", ms=2000)
         self.status_changed.emit()
 
@@ -722,7 +766,7 @@ class PetController(QObject):
         self.save()
 
     def _apply_mode(self):
-        self.behavior.set_walking_enabled(self.settings.mode == "free" and not self.playing)
+        self.behavior.set_walking_enabled(self.settings.mode == "free" and not self.playing and not self.life.busy)
         self.behavior.auto_wake = self.settings.mode != "still"
 
     def _resize_keeping_feet(self, new_side: int):
@@ -821,17 +865,16 @@ class PetController(QObject):
     def save(self):
         pos = self.pet_rect().topLeft()
         self.settings.x, self.settings.y = pos.x(), pos.y()
-        self.settings.affection = self.companion.affection
-        self.settings.feeds = self.companion.feeds
-        self.settings.hunger = self.companion.hunger_int
-        self.settings.energy = self.companion.energy_int
-        self.settings.first_seen = self.companion.first_seen
         self.settings.reminders = self.reminders.dump()
         self.settings.save()
+        model = self.life.model
+        model.affection, model.feeds = self.companion.affection, self.companion.feeds
+        save_life(model)
         self._last_save = time.monotonic()
 
     def shutdown(self):
         self._put_away_toys()
+        self.life.tag.hide()
         self._bg_timer.stop()
         self._timer.stop()
         self._win_timer.stop()

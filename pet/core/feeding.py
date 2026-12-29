@@ -7,8 +7,8 @@ Box = tuple[float, float, float, float]  # left, top, right, bottom
 class SpoonFeeding:
     SERVINGS = 6
 
-    def __init__(self):
-        self.servings = self.SERVINGS  # 还没被吃掉的勺数，包括勺子上的
+    def __init__(self, servings: int = SERVINGS):
+        self.servings = servings  # 还没被吃掉的勺数，包括勺子上的
         self.loaded = False
         self._last: Point | None = None  # 上一次在碗里的位置
         self._stroke = 0.0

@@ -153,10 +153,10 @@ class YogurtTable(QObject):
         self._idle.setInterval(IDLE_CLOSE_MS)
         self._idle.timeout.connect(self._idle_timeout)
 
-    def open(self, pet: QRect, facing: int, screen: QRect) -> int:
+    def open(self, pet: QRect, facing: int, screen: QRect, servings: int = SpoonFeeding.SERVINGS) -> int:
         """把碗摆在猫面前；那一侧放不下就换另一侧。返回碗在猫的哪一侧。"""
         side = pet.width()
-        self.rules = SpoonFeeding()
+        self.rules = SpoonFeeding(servings)
         self._screen = screen
         self._reach = max(16.0, side * 0.14)
         self.bowl.set_width(round(side * 0.72))

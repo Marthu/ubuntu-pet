@@ -43,6 +43,7 @@ class Behavior:
         self.walking_enabled = True
         self.auto_wake = True  # 睡够了自己醒；原地休息模式下关闭
         self.sleep_after = self.SLEEP_AFTER
+        self.speed_scale = 1.0  # 生病时走得慢
         self.gravity = gravity  # 关闭时停在松手的高度，打开时落到地面
         self.facing = 1
         self.x, self.y = x, y
@@ -241,7 +242,7 @@ class Behavior:
         self._enter(State.WALK)
 
     def _walk(self, dt: float):
-        step = self.WALK_SPEED * self._walk_speed_mult * dt
+        step = self.WALK_SPEED * self._walk_speed_mult * self.speed_scale * dt
         if abs(self.target_x - self.x) <= step:
             self.x = self.target_x
             self._enter(State.IDLE)

@@ -28,9 +28,10 @@ from PySide6.QtCore import QEvent, QMimeData, QPoint, QPointF, Qt, QUrl
 from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QImage, QMouseEvent, QPainter
 from PySide6.QtWidgets import QApplication, QWidget
 
-from pet.config import USER_SKINS_DIR, Settings
+from pet.config import USER_SKINS_DIR, Settings, load_life
 from pet.controller import PetController
 from pet.core.behavior import State
+from pet.core.life import catalog as C
 from pet.ui.animation import SpriteSet, discover_skins
 from pet.ui.reminder_dialog import ReminderDialog
 from pet.ui.tray import Tray
@@ -102,7 +103,7 @@ def shot(name):
     folder = os.environ.get("E2E_SHOTS")
     if not folder:
         return
-    layers = (ctrl.window, ctrl.yogurt.bowl, ctrl.yogurt.spoon, ctrl.yarn.window, ctrl.effects, ctrl.bubble)
+    layers = (ctrl.window, ctrl.yogurt.bowl, ctrl.yogurt.spoon, ctrl.yarn.window, ctrl.life.tag, ctrl.effects, ctrl.bubble)
     layers = [w for w in layers if w.isVisible()]
     area = layers[0].geometry()
     for w in layers:
@@ -278,6 +279,8 @@ def check_yogurt():
         ctrl.switch_skin(skin)
         ctrl.recenter()
         ctrl.behavior.facing = facing
+        ctrl.life.model.inventory["yogurt"] = 3
+        ctrl.life.model.stats.satiety = 40
         feeds, love = ctrl.companion.feeds, ctrl.companion.affection
         ctrl.toggle_nap()
         ctrl.toggle_yogurt()  # 睡着时也会醒来吃
@@ -319,6 +322,8 @@ def check_yogurt():
 
     ctrl.switch_skin("golden_cat")
     ctrl.recenter()
+    ctrl.life.model.inventory["yogurt"] = 3
+    ctrl.life.model.stats.satiety = 40
     ctrl.toggle_yogurt()
     bowl, spoon = ctrl.yogurt.bowl, ctrl.yogurt.spoon
     screen = ctrl._screen.availableGeometry()
@@ -418,6 +423,180 @@ def check_yarn():
     ctrl.window.hide()
     assert not ctrl.yarn.active
     ctrl.window.show()
+
+
+def panel_shot(name):
+    folder = os.environ.get("E2E_SHOTS")
+    if folder:
+        pump(0.2)
+        tray.panel.grab().save(str(Path(folder) / f"panel_{name}.png"))
+
+
+def check_panel_and_shop():
+    model = ctrl.life.model
+    model.coins, model.stats.satiety, model.stats.comfort = 200, 40, 40
+    model.inventory.update(fish=2, can=0, yogurt=1)
+    panel = tray.panel
+    for i, tab in enumerate(("状态", "学校", "打工", "商店", "仓库")):
+        panel.open(tab)
+        panel_shot(f"{i}")
+    panel.open("仓库")
+    assert panel.bag_rows["fish"][0].isVisible() and not panel.bag_rows["can"][0].isVisible()
+    panel.open("商店")
+    panel.shop_rows["can"][1].click()
+    panel.shop_rows["bath"][1].click()
+    assert (model.count("can"), model.count("bath"), model.coins) == (1, 1, 200 - 16 - 10), panel.message.text()
+    panel.open("仓库")
+    panel.bag_rows["can"][2].click()
+    panel.bag_rows["bath"][2].click()
+    assert model.count("can") == 0 and model.stats.satiety > 80 and model.stats.comfort > 75
+    assert not panel.bag_rows["can"][0].isVisible()
+
+    tray._refresh_status()
+    assert tray.food_actions["fish"].isEnabled() and not tray.food_actions["can"].isEnabled()
+    model.stats.satiety = 40
+    tray.food_actions["fish"].trigger()
+    assert model.count("fish") == 1 and abs(model.stats.satiety - 60) < 1
+
+    ctrl.recenter()
+    model.stats.satiety = 40
+    for close in (lambda: panel.bag_rows["yogurt"][2].click(), tray.food_actions["yogurt"].trigger):
+        panel.open("仓库")
+        panel.bag_rows["yogurt"][2].click()
+        assert ctrl.yogurt.active and panel.bag_rows["yogurt"][2].text() == "收起碗", panel.message.text()
+        tray._refresh_status()
+        assert tray.food_actions["yogurt"].text() == "收起酸奶碗"
+        close()
+        assert not ctrl.yogurt.active and model.count("yogurt") == 1, "没吃就收起，不扣库存"
+
+    panel.open("状态")
+    coins = model.coins
+    panel.sign_button.click()
+    assert model.coins == coins + C.SIGN_IN_COINS and not panel.sign_button.isEnabled()
+    panel.hide()
+
+
+def check_study_and_work():
+    model = ctrl.life.model
+    stats = model.stats
+    for skin in ("golden_cat", "cat"):
+        ctrl.switch_skin(skin)
+        ctrl.recenter()
+        stats.satiety = stats.comfort = stats.energy = stats.health = 90
+        model.today_lessons.clear()
+        tray.panel.open("学校")
+        tray.panel.course_rows["math"][2].click()
+        assert ctrl.life.busy, tray.panel.message.text()
+        tray.panel.hide()
+        ctrl.bubble.hide()
+        pump(1.5)
+        assert ctrl.life.prop() == "book" and ctrl.life.tag.isVisible() and "数学" in ctrl.life.tag.text
+        shot(f"class_{skin}")
+        x = ctrl.behavior.x
+        pump(2)
+        assert ctrl.behavior.x == x and model.partial["math"] > 2, "上课时不能走开，进度要往前走"
+
+        center = ctrl.window.geometry().center()
+        mouse(QEvent.Type.MouseButtonPress, center)
+        mouse(QEvent.Type.MouseButtonRelease, center, L, NONE)
+        assert ctrl.behavior.state is State.REACT and ctrl.life.busy
+        pump(1.5)
+        drag_pet_to(ctrl.behavior.x - 200, ctrl.behavior.y - 150)
+        pump(0.3)
+        assert ctrl.life.busy and ctrl.life.prop() == "book" and ctrl.window.mask().contains(
+            QPoint(round(ctrl.side * 0.7), round(ctrl.side * 0.82)))
+        ctrl.recenter()
+
+        partial = model.partial["math"]
+        ctrl.toggle_yarn()
+        pump(1.5)
+        assert ctrl.life.prop() is None and "暂停" in ctrl.life.tag.text and model.partial["math"] - partial < 1.2
+        ctrl.toggle_yarn()
+        ctrl.toggle_nap()
+        partial = model.partial["math"]
+        pump(1.5)
+        assert ctrl.behavior.state is State.SLEEP and model.partial["math"] == partial
+        ctrl.toggle_nap()
+
+        ctrl.set_user_hidden(True)
+        partial = model.partial["math"]
+        pump(2.2)
+        assert model.partial["math"] > partial and not ctrl.life.tag.isVisible(), "隐藏后照常计时"
+        ctrl.set_user_hidden(False)
+        assert ctrl.life.tag.isVisible()
+
+        lessons, ability = model.lessons["math"], model.abilities["int"]
+        ctrl.life.tick(C.LESSON_SEC)
+        assert not ctrl.life.busy and (model.lessons["math"], model.abilities["int"]) == (lessons + 1, ability + 5)
+        pump(1.5)
+        assert ctrl.life.prop() is None and not ctrl.life.tag.isVisible()
+
+        for job, diplomas in (("bricks", 0), ("flyers", 0), ("reporter", 1)):
+            model.diplomas.update(int=diplomas)
+            stats.satiety = stats.comfort = stats.energy = 90
+            tray.panel.open("打工")
+            tray.panel.job_rows[job][1].click()
+            assert ctrl.life.busy, tray.panel.message.text()
+            tray.panel.hide()
+            ctrl.bubble.hide()
+            ctrl.effects.clear()
+            pump(1.3)
+            shot(f"work_{job}_{skin}")
+            coins = model.coins
+            ctrl.life.tick(C.SHIFT_SEC)
+            assert not ctrl.life.busy and model.coins >= coins + 19 and "下班" in ctrl.bubble.text
+        model.diplomas.update(int=0)
+        pump(1.5)
+
+    ctrl.switch_skin("golden_cat")
+    ctrl.recenter()
+    ctrl.life.start_class("art")
+    ctrl.set_mode("still")
+    pump(1.5)
+    print(f"      上课时 CPU {cpu_percent(4):.2f}%")
+    ctrl.set_mode("free")
+    ctrl.save()
+    saved = load_life(ctrl.settings)
+    assert saved.activity and saved.activity.key == "art" and saved.coins == model.coins
+    tray._refresh_status()
+    assert tray.stop_action.isVisible()
+    tray.stop_action.trigger()
+    assert not ctrl.life.busy
+
+    ctrl.start_pomodoro(25, 5)
+    assert ctrl.life.busy and model.activity.auto
+    ctrl.cancel_pomodoro()
+    assert not ctrl.life.busy
+    coins = model.coins
+    ctrl.start_pomodoro(0, 5)
+    ctrl._bg_poll()
+    assert model.coins == coins + C.POMODORO_COINS and not ctrl.life.busy and "元宝" in ctrl.bubble.text
+    ctrl.cancel_pomodoro()
+
+
+def check_sickness():
+    model = ctrl.life.model
+    stats = model.stats
+    ctrl.recenter()
+    stats.sick, stats.health, stats.satiety, stats.comfort = 2, 30, 60, 60
+    ctrl.life.apply_condition()
+    ctrl.life.refresh_tag()
+    ctrl.bubble.hide()
+    pump(0.3)
+    shot("sick")
+    assert ctrl.behavior.speed_scale == 0.5 and "特效药" in ctrl.life.tag.text
+    assert not ctrl.try_window_jump(True) and "不舒服" in ctrl.bubble.text
+    ctrl.toggle_yarn()
+    pump(1.0)
+    x = ctrl.behavior.x
+    throw_ball(8)
+    pump(1.5)
+    assert ctrl.behavior.x == x, "生病时不追球"
+    ctrl.toggle_yarn()
+    model.coins = 100
+    assert ctrl.life.buy("special_medicine") is None and ctrl.life.use("special_medicine") is None
+    pump(0.3)
+    assert stats.sick == 0 and ctrl.behavior.speed_scale == 1.0 and not ctrl.life.tag.isVisible()
 
 
 def check_shutdown():

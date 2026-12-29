@@ -42,7 +42,7 @@ class SpoonTest(unittest.TestCase):
 
     def test_whole_bowl(self):
         s = SpoonFeeding()
-        ct = CompanionTracker(hunger=50)
+        ct = CompanionTracker()
         for _ in range(s.SERVINGS):
             self.assertEqual(self.scoop(s), "scooped")
             self.assertEqual(s.move(MOUTH, BOWL, MOUTH, 20), "eaten")
@@ -50,7 +50,7 @@ class SpoonTest(unittest.TestCase):
         self.assertTrue(s.finished)
         self.assertEqual(s.level, 0)
         self.assertIsNone(self.scoop(s))
-        self.assertEqual((ct.feeds, ct.hunger_int), (1, 80))
+        self.assertEqual((ct.feeds, ct.affection), (1, 9))
 
 
 if __name__ == "__main__":

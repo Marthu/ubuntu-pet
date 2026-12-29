@@ -4,6 +4,8 @@ from PySide6.QtCore import QPoint, QPointF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QRegion
 from PySide6.QtWidgets import QApplication, QWidget
 
+from .desk import draw_prop
+
 
 class PetWindow(QWidget):
     left_clicked = Signal()
@@ -34,6 +36,7 @@ class PetWindow(QWidget):
         self._smooth = False
         self._draw_dy = 0
         self._licking: QPointF | None = None
+        self._prop: tuple[str, int] | None = None
         self._press_pos: QPoint | None = None
         self._dragging = False
 
@@ -47,6 +50,12 @@ class PetWindow(QWidget):
         """在嘴边画上酸奶和舌头；mouth 是占画面的比例，None 表示擦干净。"""
         if mouth != self._licking:
             self._licking = mouth
+            self.update()
+
+    def set_prop(self, prop: tuple[str, int] | None):
+        """身前的道具：(种类, 朝向)；None 表示没有。"""
+        if prop != self._prop:
+            self._prop = prop
             self.update()
 
     def apply_mask(self, region: QRegion):
@@ -65,6 +74,9 @@ class PetWindow(QWidget):
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         target = self.rect().translated(0, self._draw_dy) if self._draw_dy else self.rect()
         p.drawImage(target, self._image)
+        if self._prop is not None:
+            kind, facing = self._prop
+            draw_prop(p, kind, self.width(), facing, self._draw_dy)
         if self._licking is not None:
             s = self.width()
             m = QPointF(self._licking.x() * s, self._licking.y() * s + self._draw_dy)

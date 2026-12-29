@@ -10,7 +10,9 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from ..config import MODES, OPACITIES, REMINDER_OPTIONS, SCALES, USER_SKINS_DIR, autostart_enabled, set_autostart
 from ..controller import PetController
 from ..core.behavior import State
+from ..core.life import catalog as C
 from .animation import SpriteSet
+from .panel import Panel
 from .reminder_dialog import ReminderDialog
 
 
@@ -18,19 +20,27 @@ class Tray:
     def __init__(self, controller: PetController):
         self.ctrl = controller
         self.menu = QMenu()
+        self.panel = Panel(controller)
 
         # 顶部只读状态栏
         self.status_action = self.menu.addAction("")
         self.status_action.setEnabled(False)
         self.menu.addSeparator()
 
-        # 投喂与快捷动作
-        feed_menu = self.menu.addMenu("投喂零食")
-        feed_menu.addAction("小鱼干（+22 饱食）").triggered.connect(lambda: controller.feed_pet("fish"))
-        feed_menu.addAction("豪华猫罐头（+45 饱食）").triggered.connect(lambda: controller.feed_pet("can"))
+        self.menu.addAction("养成面板…").triggered.connect(lambda: self.panel.open())
+        self.stop_action = self.menu.addAction("")
+        self.stop_action.triggered.connect(controller.life.stop)
 
-        self.yogurt_action = feed_menu.addAction("酸奶（自己动手喂）")
-        self.yogurt_action.triggered.connect(controller.toggle_yogurt)
+        # 投喂与快捷动作：投喂列出仓库里的食物
+        feed_menu = self.menu.addMenu("投喂零食")
+        self.food_actions = {}
+        for key, item in C.ITEMS.items():
+            if item.kind == "food":
+                act = feed_menu.addAction(item.name)
+                act.triggered.connect(lambda _=False, k=key: controller.use_item(k))
+                self.food_actions[key] = act
+        feed_menu.addSeparator()
+        feed_menu.addAction("去商店买…").triggered.connect(lambda: self.panel.open("商店"))
 
         action_menu = self.menu.addMenu("快捷动作")
         action_menu.addAction("跳到隔壁窗口").triggered.connect(lambda: controller.try_window_jump(force_announce=True))
@@ -192,11 +202,33 @@ class Tray:
     def _refresh_status(self, *_):
         c = self.ctrl
         sleeping = c.behavior.state is State.SLEEP
-        summary = c.companion.status_summary(c.sprites.name, sleeping=sleeping)
+        model = c.life.model
+        stats = model.stats
+        if c.life.busy:
+            summary = f"{c.sprites.name} · {c.life.activity_detail()}"
+        elif c.companion.pomodoro_phase != "off":
+            summary = f"{c.sprites.name} · {c.companion.pomodoro_label()}"
+        else:
+            mood = c.companion.mood(sleeping, stats.hungry, stats.tired, c.life.sick)
+            summary = (
+                f"{c.sprites.name} · {mood} · 饱食 {stats.satiety:.0f} · 舒适 {stats.comfort:.0f}"
+                f" · 健康 {stats.health:.0f} · 元宝 {model.coins}"
+            )
         self.status_action.setText(summary)
+        self.stop_action.setVisible(c.life.busy)
+        if c.life.busy:
+            self.stop_action.setText("结束打工" if model.activity.kind == "work" else "结束上课")
+        for key, act in self.food_actions.items():
+            item, have = C.ITEMS[key], model.count(key)
+            if key == "yogurt":
+                text = "收起酸奶碗" if c.yogurt.active else f"酸奶（自己动手喂）×{have}"
+                act.setEnabled(c.yogurt.active or bool(have or model.yogurt_left))
+            else:
+                text = f"{item.name} ×{have}（+{item.satiety} 饱食）"
+                act.setEnabled(have > 0)
+            act.setText(text)
         self.toggle.setText("显示" if c.user_hidden else "隐藏")
         self.nap_action.setText("叫醒小猫" if sleeping else "哄睡 / 打个盹")
-        self.yogurt_action.setText("收起酸奶碗" if c.yogurt.active else "酸奶（自己动手喂）")
         self.yarn_action.setText("收起毛线球" if c.yarn.active else "玩毛线球")
         running = c.companion.pomodoro_phase != "off"
         for act in self.pomo_starts:

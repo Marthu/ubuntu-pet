@@ -79,26 +79,15 @@ class CompanionTest(unittest.TestCase):
         chat = cl.random_chat("cursor", datetime.datetime(2026, 12, 29, 8, 30))
         self.assertTrue(isinstance(chat, str) and len(chat) > 0)
 
-    def test_pomodoro_reminder_hunger_energy_and_feeding(self):
-        ct = CompanionTracker(affection=0, hunger=50, energy=60, reminder_minutes=30, rng=random.Random(1))
+    def test_pomodoro_reminder_mood_and_feeding(self):
+        ct = CompanionTracker(affection=0, reminder_minutes=30, rng=random.Random(1))
         self.assertEqual(ct.mood(), "放松")
-        line_fish = ct.feed("fish")
-        self.assertTrue(len(line_fish) > 0)
-        self.assertEqual((ct.feeds, ct.affection, ct.hunger_int, ct.mood()), (1, 3, 72, "超开心"))
-
-        line_can = ct.feed("can")
-        self.assertTrue(len(line_can) > 0)
-        self.assertEqual((ct.feeds, ct.affection, ct.hunger_int), (2, 9, 100))
-
-        # 轻度饱食/精力缓慢演变，不会饿死（下限 10）
-        ct.tick(36000.0, sleeping=False, active=True)
-        self.assertEqual(ct.hunger_int, 10)
-        self.assertTrue(ct.is_hungry)
-        self.assertEqual(ct.mood(), "有点饿")
-        # 睡觉恢复精力
-        before_e = ct.energy
-        ct.tick(600.0, sleeping=True)
-        self.assertGreater(ct.energy, before_e)
+        self.assertTrue(ct.feed("fish", 3))
+        self.assertEqual((ct.feeds, ct.affection, ct.mood()), (1, 3, "超开心"))
+        self.assertTrue(ct.feed("can", 6))
+        self.assertEqual((ct.feeds, ct.affection), (2, 9))
+        self.assertEqual(ct.mood(hungry=True), "有点饿")
+        self.assertEqual(ct.mood(sick=True, hungry=True), "不舒服")
 
         # 文件拖放互动
         msg_one = ct.react_to_files(["/home/user/notes.py"])

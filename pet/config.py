@@ -1,4 +1,4 @@
-"""用户设置（~/.config/desktop_pet/settings.json）与开机自启文件。"""
+"""用户设置、养成存档（~/.config/desktop_pet/）与开机自启文件。"""
 
 import json
 import os
@@ -6,8 +6,11 @@ import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .core.life.life import Life
+
 CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
 SETTINGS_FILE = CONFIG_HOME / "desktop_pet" / "settings.json"
+PET_FILE = CONFIG_HOME / "desktop_pet" / "pet.json"
 DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
 USER_SKINS_DIR = DATA_HOME / "desktop_pet" / "skins"
 AUTOSTART_FILE = CONFIG_HOME / "autostart" / "desktop-pet.desktop"
@@ -105,13 +108,48 @@ class Settings:
         return s
 
     def save(self):
-        try:
-            SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-            tmp = SETTINGS_FILE.with_suffix(".tmp")
-            tmp.write_text(json.dumps(asdict(self), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            tmp.replace(SETTINGS_FILE)
-        except OSError as e:
-            print(f"设置保存失败：{e}", file=sys.stderr)
+        _write_json(SETTINGS_FILE, asdict(self), "设置")
+
+
+def _write_json(path: Path, data: dict, what: str):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    except OSError as e:
+        print(f"{what}保存失败：{e}", file=sys.stderr)
+
+
+def _backup_broken(path: Path, error: Exception, what: str):
+    print(f"{what}无法读取，从头开始：{error}", file=sys.stderr)
+    try:
+        path.replace(path.with_suffix(".broken"))
+    except OSError:
+        pass
+
+
+def load_life(settings: Settings) -> Life:
+    """读取养成进度。还没有存档时，从旧版设置里接过饱食、精力、亲密度和投喂次数。"""
+    try:
+        data = json.loads(PET_FILE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("格式不对")
+        return Life.from_dict(data)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as e:
+        _backup_broken(PET_FILE, e, "养成存档")
+    life = Life()
+    life.stats.satiety, life.stats.energy = float(settings.hunger), float(settings.energy)
+    life.affection, life.feeds = settings.affection, settings.feeds
+    life.first_seen = settings.first_seen or life.first_seen
+    life.note("来到了你身边")
+    return life
+
+
+def save_life(life: Life):
+    _write_json(PET_FILE, life.to_dict(), "养成进度")
 
 
 def autostart_enabled() -> bool:
